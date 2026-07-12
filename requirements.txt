@@ -2,3 +2,4 @@ seleniumbase
 pyotp
 fastapi
 uvicorn[standard]
+pyyaml

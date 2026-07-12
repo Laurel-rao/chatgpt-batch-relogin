@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ChatGPT Auth · Admin Dashboard</title>
+  <meta name="description" content="Admin dashboard for ChatGPT Auth Retrieval and CliProxyAPI management" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/admin/static/style.css" />
+</head>
+<body>
+  <div class="app">
+    <!-- Sidebar -->
+    <nav class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <div class="logo">
+          <div class="logo-icon">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+              <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <span class="logo-text">Auth Admin</span>
+        </div>
+      </div>
+
+      <div class="sidebar-nav">
+        <button class="nav-item active" onclick="switchTab('dashboard')" id="nav-dashboard">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>
+          </svg>
+          <span>Dashboard</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('accounts')" id="nav-accounts">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+            <circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+          </svg>
+          <span>Accounts</span>
+          <span class="badge" id="badge-accounts">0</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('config')" id="nav-config">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/>
+          </svg>
+          <span>Config</span>
+        </button>
+        <button class="nav-item" onclick="switchTab('jobs')" id="nav-jobs">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+          </svg>
+          <span>Jobs</span>
+          <span class="badge badge-live" id="badge-jobs">0</span>
+        </button>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="proxy-status" id="proxy-status-indicator">
+          <div class="status-dot" id="proxy-dot"></div>
+          <div class="status-info">
+            <span class="status-label">CliProxyAPI</span>
+            <span class="status-value" id="proxy-status-text">checking…</span>
+          </div>
+        </div>
+      </div>
+    </nav>
+
+    <!-- Main content -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 class="page-title" id="page-title">Dashboard</h1>
+          <span class="page-subtitle" id="page-subtitle">Overview of your auth retrieval system</span>
+        </div>
+        <div class="topbar-right">
+          <button class="btn btn-ghost btn-sm" onclick="refreshAll()" id="refresh-btn">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/>
+              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/>
+            </svg>
+            Refresh
+          </button>
+          <div class="api-status">
+            <div class="status-dot status-ok" id="api-dot"></div>
+            <span id="api-status-text">API Online</span>
+          </div>
+        </div>
+      </header>
+
+      <!-- Dashboard Tab -->
+      <div class="tab-content active" id="tab-dashboard">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon stat-icon-blue">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+              </svg>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value" id="stat-active">0</div>
+              <div class="stat-label">Active Jobs</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon stat-icon-orange">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>
+              </svg>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value" id="stat-pending">0</div>
+              <div class="stat-label">Pending Jobs</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon stat-icon-green">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>
+                <path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+              </svg>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value" id="stat-accounts">0</div>
+              <div class="stat-label">Auth Accounts</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon stat-icon-purple">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+              </svg>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value" id="stat-proxy">—</div>
+              <div class="stat-label">Proxy Status</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Quick Add Account -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+                <circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>
+              </svg>
+              Quick Add Account
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="quick-add-form">
+              <div class="form-group">
+                <label class="form-label">Credentials</label>
+                <input type="text" class="form-input" id="quick-creds" placeholder="email|password|2fa_secret (2fa optional)" autocomplete="off" />
+                <span class="form-hint">Format: email|password or email|password|TOTP_SECRET</span>
+              </div>
+              <div class="form-check-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="quick-save-proxy" checked />
+                  <span class="checkmark"></span>
+                  Auto-save to CliProxyAPI auth-dir
+                </label>
+              </div>
+              <button class="btn btn-primary" onclick="submitQuickAdd()" id="quick-add-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+                Add Account
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Proxy Config Summary -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+              </svg>
+              CliProxyAPI Config Summary
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" onclick="switchTab('config')">Edit Config →</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="config-summary" id="config-summary">
+              <div class="loading-skeleton"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Proxy Service Control -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>
+              </svg>
+              Service Control
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="service-controls">
+              <button class="btn btn-success" onclick="serviceAction('start')" id="btn-start">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="5 3 19 12 5 21 5 3"/>
+                </svg>
+                Start
+              </button>
+              <button class="btn btn-warning" onclick="serviceAction('restart')" id="btn-restart">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                </svg>
+                Restart
+              </button>
+              <button class="btn btn-danger" onclick="serviceAction('stop')" id="btn-stop">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="3" width="18" height="18" rx="2"/>
+                </svg>
+                Stop
+              </button>
+              <button class="btn btn-secondary" onclick="serviceAction('enable')" id="btn-enable">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M5 12h14"/><path d="M12 5l7 7-7 7"/>
+                </svg>
+                Enable on Boot
+              </button>
+            </div>
+            <div class="service-output" id="service-output" style="display:none;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Accounts Tab -->
+      <div class="tab-content" id="tab-accounts">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/>
+                <circle cx="12" cy="7" r="4"/>
+              </svg>
+              Add New Account
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="add-account-form">
+              <div class="form-row">
+                <div class="form-group">
+                  <label class="form-label">Email</label>
+                  <input type="email" class="form-input" id="acc-email" placeholder="user@example.com" autocomplete="email" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">Password</label>
+                  <input type="password" class="form-input" id="acc-password" placeholder="Password" autocomplete="current-password" />
+                </div>
+                <div class="form-group">
+                  <label class="form-label">2FA Secret (optional)</label>
+                  <input type="text" class="form-input" id="acc-totp" placeholder="TOTP base32 secret" autocomplete="off" />
+                </div>
+              </div>
+              <div class="form-check-row">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="acc-save-proxy" checked />
+                  <span class="checkmark"></span>
+                  Save token to CliProxyAPI auth-dir automatically
+                </label>
+              </div>
+              <button class="btn btn-primary" onclick="submitAddAccount()" id="acc-add-btn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+                </svg>
+                Login & Retrieve Token
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/>
+                <line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
+              </svg>
+              Auth Accounts in CliProxyAPI
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" onclick="loadAccounts()">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                </svg>
+                Refresh
+              </button>
+            </div>
+          </div>
+          <div class="card-body p-0">
+            <div id="accounts-table-wrap">
+              <div class="loading-state">
+                <div class="spinner"></div>
+                <span>Loading accounts…</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Config Tab -->
+      <div class="tab-content" id="tab-config">
+        <div class="config-grid">
+          <!-- Core Settings -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="12" cy="12" r="3"/>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14M4.93 4.93a10 10 0 0 0 0 14.14"/>
+                </svg>
+                Core Settings
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-group">
+                <label class="form-label">Host</label>
+                <input type="text" class="form-input" id="cfg-host" placeholder="127.0.0.1" />
+                <span class="form-hint">Use "" to bind all interfaces, "127.0.0.1" for localhost only</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Port</label>
+                <input type="number" class="form-input" id="cfg-port" placeholder="8317" />
+              </div>
+              <div class="form-group">
+                <label class="form-label">Auth Directory</label>
+                <input type="text" class="form-input" id="cfg-auth-dir" placeholder="~/.cli-proxy-api" />
+                <span class="form-hint">Directory containing auth JSON files</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">API Keys (one per line)</label>
+                <textarea class="form-input form-textarea" id="cfg-api-keys" rows="3" placeholder="my-secure-api-key-1&#10;my-secure-api-key-2"></textarea>
+                <span class="form-hint">Keys clients use to authenticate with THIS proxy</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Behavior Settings -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                </svg>
+                Behavior
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-group">
+                <label class="form-label">Request Retry Count</label>
+                <input type="number" class="form-input" id="cfg-retry" placeholder="3" min="0" max="10" />
+                <span class="form-hint">Retries on 403, 408, 500, 502, 503, 504</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Streaming Keepalive (seconds)</label>
+                <input type="number" class="form-input" id="cfg-keepalive" placeholder="15" min="0" />
+                <span class="form-hint">0 = disabled. SSE blank lines to prevent idle timeout</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Bootstrap Retries</label>
+                <input type="number" class="form-input" id="cfg-bootstrap" placeholder="1" min="0" />
+                <span class="form-hint">Retries before first byte on streaming</span>
+              </div>
+
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Codex Instructions</span>
+                  <span class="toggle-desc">Inject official Codex instructions for Codex API requests</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-codex-instructions" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Debug Logging</span>
+                  <span class="toggle-desc">Enable verbose debug output</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-debug" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Usage Statistics</span>
+                  <span class="toggle-desc">In-memory usage statistics aggregation</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-usage-stats" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Log to File</span>
+                  <span class="toggle-desc">Write logs to rotating files instead of stdout</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-log-file" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Routing -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/>
+                  <path d="M6 9v3m0 0v3M9 6h3m-3 0h-3m12 9v3m0-3v-3"/>
+                </svg>
+                Routing
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-group">
+                <label class="form-label">Routing Strategy</label>
+                <select class="form-input form-select" id="cfg-routing-strategy">
+                  <option value="round-robin">Round Robin (default)</option>
+                  <option value="fill-first">Fill First</option>
+                </select>
+                <span class="form-hint">How credentials are selected when multiple match</span>
+              </div>
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Session Affinity</span>
+                  <span class="toggle-desc">Sticky routing — same client → same credential</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-session-affinity" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Remote Management -->
+          <div class="card">
+            <div class="card-header">
+              <div class="card-title">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+                  <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+                </svg>
+                Remote Management
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="toggle-row">
+                <div class="toggle-info">
+                  <span class="toggle-label">Allow Remote Access</span>
+                  <span class="toggle-desc">Allow non-localhost management API access</span>
+                </div>
+                <label class="toggle-switch">
+                  <input type="checkbox" id="cfg-allow-remote" />
+                  <span class="toggle-slider"></span>
+                </label>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Management Secret Key</label>
+                <input type="password" class="form-input" id="cfg-secret-key" placeholder="Leave empty to disable management API" autocomplete="new-password" />
+                <span class="form-hint">All management requests require this key</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="config-actions">
+          <button class="btn btn-primary btn-lg" onclick="saveConfig()" id="btn-save-config">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
+              <polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>
+            </svg>
+            Save Config
+          </button>
+          <button class="btn btn-ghost" onclick="loadConfig()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+            </svg>
+            Reload from Disk
+          </button>
+          <button class="btn btn-warning" onclick="saveAndRestart()">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+            </svg>
+            Save & Restart Proxy
+          </button>
+        </div>
+
+        <!-- Raw YAML editor -->
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>
+              </svg>
+              Raw YAML Editor
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-ghost btn-sm" onclick="loadRawYaml()">Load</button>
+              <button class="btn btn-primary btn-sm" onclick="saveRawYaml()">Save Raw</button>
+            </div>
+          </div>
+          <div class="card-body p-0">
+            <textarea class="form-input yaml-editor" id="cfg-raw-yaml" rows="20" placeholder="Click 'Load' to view current config.yaml…" spellcheck="false"></textarea>
+          </div>
+        </div>
+      </div>
+
+      <!-- Jobs Tab -->
+      <div class="tab-content" id="tab-jobs">
+        <div class="card">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>
+              </svg>
+              Token Retrieval Jobs
+            </div>
+            <div class="card-actions">
+              <span class="live-badge">● LIVE</span>
+              <button class="btn btn-ghost btn-sm" onclick="loadJobs()">Refresh</button>
+            </div>
+          </div>
+          <div class="card-body p-0">
+            <div id="jobs-table-wrap">
+              <div class="loading-state">
+                <div class="spinner"></div>
+                <span>Loading jobs…</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <!-- Toast notifications -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <!-- Job detail modal -->
+  <div class="modal-backdrop" id="modal-backdrop" onclick="closeModal()">
+    <div class="modal" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3 class="modal-title" id="modal-title">Job Details</h3>
+        <button class="modal-close" onclick="closeModal()">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="/admin/static/app.js"></script>
+</body>
+</html>
