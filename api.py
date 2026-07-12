@@ -85,13 +85,24 @@ app = FastAPI(
 # ── Background worker ─────────────────────────────────────────────────────────
 
 async def _run_login_job(job_id: str, email: str, password: str, totp_secret: str) -> None:
-    """Acquire the browser semaphore, run the login, update job state."""
+    """Acquire the browser semaphore, run the login, update job state.
+
+    get_chatgpt_token is synchronous (SeleniumBase SB is a sync context manager),
+    so we run it in a thread-pool executor to avoid blocking the async event loop.
+    """
     job = _jobs[job_id]
     job.status = JobStatus.RUNNING
 
     async with _semaphore:
+        loop = asyncio.get_event_loop()
         try:
-            token = await get_chatgpt_token(email, password, totp_secret)
+            token = await loop.run_in_executor(
+                None,
+                get_chatgpt_token,
+                email,
+                password,
+                totp_secret,
+            )
             job.token  = token
             job.status = JobStatus.DONE
         except Exception as exc:

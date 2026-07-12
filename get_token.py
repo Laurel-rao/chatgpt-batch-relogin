@@ -5,13 +5,12 @@ Usage:
     python3 get_token.py "email|password|2fa_secret"
 """
 
-import asyncio
 import sys
 import argparse
 from browser_core import get_chatgpt_token
 
 
-async def main():
+def main():
     parser = argparse.ArgumentParser(description="ChatGPT Auth Retrieval")
     parser.add_argument("credentials", help="Format: email|password|2fa_secret")
     args = parser.parse_args()
@@ -24,7 +23,7 @@ async def main():
 
     print("[*] Starting login flow...")
     try:
-        token = await get_chatgpt_token(email, password, totp_secret)
+        token = get_chatgpt_token(email, password, totp_secret)
         print("\n" + "=" * 50)
         print("ACCESS TOKEN:")
         print(token)
@@ -35,4 +34,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

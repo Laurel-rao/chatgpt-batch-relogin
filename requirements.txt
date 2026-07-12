@@ -1,5 +1,4 @@
-playwright
+seleniumbase
 pyotp
-pyvirtualdisplay
 fastapi
 uvicorn[standard]

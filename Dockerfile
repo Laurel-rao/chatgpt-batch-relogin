@@ -2,12 +2,43 @@
 FROM python:3.11-slim
 
 # ─── System dependencies ─────────────────────────────────────────────────────
-# xvfb + xauth  → virtual framebuffer (lets Chrome run headful without a monitor)
-# ca-certificates → HTTPS trust
+# SeleniumBase's SB manager auto-starts Xvfb on headless Linux when uc=True,
+# so we still need the xvfb + xauth packages. Chrome also needs these libs.
+# chromium-driver is NOT installed here; SeleniumBase downloads its own
+# patched chromedriver via `sbase get chromedriver`.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb \
         xauth \
+        wget \
+        gnupg \
         ca-certificates \
+        fonts-liberation \
+        libappindicator3-1 \
+        libasound2 \
+        libatk-bridge2.0-0 \
+        libatk1.0-0 \
+        libcups2 \
+        libdbus-1-3 \
+        libgdk-pixbuf2.0-0 \
+        libnspr4 \
+        libnss3 \
+        libx11-xcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxrandr2 \
+        libgbm1 \
+        libpango-1.0-0 \
+        libpangocairo-1.0-0 \
+        libgtk-3-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Google Chrome (stable) — SeleniumBase UC Mode requires real Chrome,
+# not Chromium, for its patched chromedriver to work correctly.
+RUN wget -q -O /tmp/chrome.deb \
+        "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
+    && rm /tmp/chrome.deb \
     && rm -rf /var/lib/apt/lists/*
 
 # ─── App files ───────────────────────────────────────────────────────────────
@@ -17,10 +48,11 @@ COPY browser_core.py .
 COPY api.py .
 COPY get_token.py .
 
-# ─── Python dependencies + Playwright browser ────────────────────────────────
+# ─── Python dependencies + SeleniumBase chromedriver ─────────────────────────
+# `sbase get chromedriver` downloads the patched UC-Mode-compatible chromedriver
+# that matches the installed Chrome version.
 RUN pip install --no-cache-dir -r requirements.txt \
-    && playwright install chromium \
-    && playwright install-deps chromium
+    && sbase get chromedriver latest
 
 # ─── Expose API port ─────────────────────────────────────────────────────────
 EXPOSE 8000
