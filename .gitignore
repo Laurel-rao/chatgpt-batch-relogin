@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Playwright
+playwright/.local-browsers/
+
+# Planning files (internal workflow, not for the repo)
+task_plan.md
+progress.md
+findings.md
+.plan-attestation
+.planning/
+
+# Environment
+.env
+*.env
+
+# Logs
+*.log
+
+# IDE
+.vscode/
+.idea/
+*.swp

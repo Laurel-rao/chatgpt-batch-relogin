@@ -1,0 +1,5 @@
+playwright
+pyotp
+pyvirtualdisplay
+fastapi
+uvicorn[standard]
