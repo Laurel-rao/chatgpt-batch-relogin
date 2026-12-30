@@ -1,32 +1,46 @@
 """
 api.py — FastAPI service for ChatGPT auth token retrieval + CliProxyAPI admin management.
 
+JSON APIs live under /api. Admin login uses a session cookie or ADMIN_API_TOKEN.
+GET /api/health, POST /api/auth/login and GET /api/auth/session are public;
+every other /api/* route requires authentication.
+
 Design:
+  -- Auth --
+  POST /api/auth/login    → Username/password login; sets c2t_session and returns csrf_token.
+  GET  /api/auth/session  → Current cookie session (always 200).
+  POST /api/auth/logout   → Clear the session cookie.
+
   -- Token Retrieval (sub2api OpenAI OAuth via Patchright) --
-  POST /token         → Enqueues a login job, returns job_id immediately (non-blocking).
-  POST /token/batch   → Enqueues one login job per account line/list item.
-  GET  /job/{job_id}  → Poll for job status, token and metadata.
-  DELETE /job/{job_id}→ Remove a completed job.
-  GET  /health        → Liveness check + sub2api configuration flags.
+  POST /api/token         → Enqueues a login job, returns job_id immediately (non-blocking).
+  POST /api/token/batch   → Enqueues one login job per account line/list item.
+  GET  /api/job/{job_id}  → Poll for job status, token and metadata.
+  DELETE /api/job/{job_id}→ Remove a completed job.
+  GET  /api/health        → Liveness check + sub2api configuration flags (public).
 
   -- Admin: sub2api --
-  GET    /admin/sub2api/config        → Non-sensitive sub2api configuration summary.
+  GET    /api/admin/sub2api/config        → Non-sensitive sub2api configuration summary.
+  POST   /api/admin/sub2api/probe         → Probe sub2api reachability and admin auth.
+  GET    /api/admin/notify/config         → Non-sensitive notification configuration.
+  PUT    /api/admin/notify/config         → Save webhook / WeCom / email notify settings.
+  POST   /api/admin/notify/test           → Send a test notification through selected channels.
 
   -- Admin: Account Management --
-  GET    /admin/accounts              → List all auth JSON files from auth-dir with metadata.
-  DELETE /admin/accounts/{filename}   → Remove an auth file from auth-dir.
-  PATCH  /admin/accounts/{filename}   → Toggle 'disabled' flag on an auth file.
+  GET    /api/admin/accounts              → List all auth JSON files from auth-dir with metadata.
+  DELETE /api/admin/accounts/{filename}   → Remove an auth file from auth-dir.
+  PATCH  /api/admin/accounts/{filename}   → Toggle 'disabled' flag on an auth file.
 
   -- Admin: Config Management --
-  GET   /admin/config                 → Read cliproxyapi config.yaml, return as JSON.
-  PUT   /admin/config                 → Write full config.yaml from JSON body.
-  PATCH /admin/config                 → Update specific top-level fields in config.yaml.
-  POST  /admin/cliproxy/restart       → Reload cliproxyapi (systemctl --user restart).
-  GET   /admin/cliproxy/status        → Check if cliproxyapi service is running.
+  GET   /api/admin/config                 → Read cliproxyapi config.yaml, return as JSON.
+  PUT   /api/admin/config                 → Write full config.yaml from JSON body.
+  PATCH /api/admin/config                 → Update specific top-level fields in config.yaml.
+  POST  /api/admin/cliproxy/restart       → Reload cliproxyapi (systemctl --user restart).
+  GET   /api/admin/cliproxy/status        → Check if cliproxyapi service is running.
 
   -- Admin UI --
-  GET /admin          → Serve the web admin dashboard (index.html).
-  GET /admin/static/* → Serve admin UI static assets.
+  GET /admin            → Serve the built React admin dashboard (frontend/dist), or the legacy admin_ui fallback.
+  GET /admin/assets/*   → Serve the built frontend assets.
+  GET /admin/static/*   → Serve legacy admin UI static assets.
 
 Concurrency:
   A semaphore (MAX_CONCURRENT_BROWSERS env var, default 3) caps simultaneous browser instances.
@@ -36,6 +50,8 @@ Usage:
 """
 
 import asyncio
+import random
+import threading
 import uuid
 import os
 import time
@@ -43,24 +59,45 @@ import json
 import subprocess
 import glob
 import re
+from contextlib import asynccontextmanager
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Any
 
 import yaml
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, Request, APIRouter, Response
 from fastapi.responses import JSONResponse, HTMLResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from account_probe import probe_access_token
 from account_store import SavedAccountStore
-from oauth_core import Sub2APIClient, get_chatgpt_token_oauth
+from auto_probe_runtime import (
+    mark_loop_started,
+    mark_loop_stopped,
+    mark_tick,
+    snapshot as auto_probe_snapshot,
+)
+from auto_relogin import (
+    auto_relogin_block_reason,
+    is_banned_login_error,
+    probe_needs_relogin,
+)
+from auth import COOKIE_NAME, AdminAuth, install_auth_middleware, live_auth
+from credential_parse import parse_credential_line as _parse_credential_line
+from job_store import JobStore
+from login_log import LoginLogStore
+from notify import NotifyStore, default_config_path as _default_notify_config_path
+from oauth_core import (
+    DEFAULT_ACCOUNT_CONCURRENCY,
+    DEFAULT_ACCOUNT_PRIORITY,
+    Sub2APIClient,
+    get_chatgpt_token_oauth,
+)
 
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-MAX_CONCURRENT = int(os.environ.get("MAX_CONCURRENT_BROWSERS", "3"))
 JOB_TTL = int(os.environ.get("JOB_TTL_SECONDS", str(60 * 30)))  # keep jobs 30 min
 
 CLIPROXY_CONFIG_PATH = Path(
@@ -70,6 +107,7 @@ CLIPROXY_AUTH_DIR = Path(
     os.environ.get("CLIPROXY_AUTH_DIR", os.path.expanduser("~/.cli-proxy-api"))
 )
 ADMIN_UI_DIR = Path(__file__).parent / "admin_ui"
+FRONTEND_DIST_DIR = Path(__file__).parent / "frontend" / "dist"
 SAVED_ACCOUNTS_DIR = Path(
     os.environ.get(
         "SAVED_ACCOUNTS_DIR",
@@ -77,6 +115,23 @@ SAVED_ACCOUNTS_DIR = Path(
     )
 )
 SAVED_ACCOUNTS_STORE = SavedAccountStore(SAVED_ACCOUNTS_DIR)
+LOGIN_LOG_PATH = Path(
+    os.environ.get(
+        "LOGIN_LOG_PATH",
+        str(Path(__file__).parent / "data" / "login_logs.jsonl"),
+    )
+)
+LOGIN_LOG_STORE = LoginLogStore(LOGIN_LOG_PATH)
+JOBS_PATH = Path(
+    os.environ.get(
+        "JOBS_PATH",
+        str(Path(__file__).parent / "data" / "jobs.json"),
+    )
+)
+JOB_STORE = JobStore(JOBS_PATH)
+NOTIFY_CONFIG_PATH = _default_notify_config_path()
+NOTIFY_STORE = NotifyStore(NOTIFY_CONFIG_PATH)
+_notify_tasks: set = set()
 
 # sub2api backend configuration — values saved from the Config tab override env defaults.
 SUB2API_CONFIG_PATH = Path(
@@ -106,6 +161,22 @@ def _sub2api_setting(key: str, env_value: Any) -> Any:
     if key in _SUB2API_SAVED_CONFIG and _SUB2API_SAVED_CONFIG[key] is not None:
         return _SUB2API_SAVED_CONFIG[key]
     return env_value
+
+
+def _clamp_max_concurrent(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = 3
+    return max(1, min(parsed, 10))
+
+
+MAX_CONCURRENT = _clamp_max_concurrent(
+    _sub2api_setting(
+        "max_concurrent",
+        os.environ.get("MAX_CONCURRENT_BROWSERS", "3"),
+    )
+)
 
 
 SUB2API_BASE = str(
@@ -155,6 +226,97 @@ SUB2API_HEADLESS = bool(
 )
 
 
+def _clamp_account_concurrency(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_ACCOUNT_CONCURRENCY
+    return max(1, min(parsed, 1000))
+
+
+def _clamp_account_priority(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = DEFAULT_ACCOUNT_PRIORITY
+    return max(0, min(parsed, 1000))
+
+
+SUB2API_ACCOUNT_CONCURRENCY = _clamp_account_concurrency(
+    _sub2api_setting(
+        "account_concurrency",
+        os.environ.get("SUB2API_ACCOUNT_CONCURRENCY", str(DEFAULT_ACCOUNT_CONCURRENCY)),
+    )
+)
+SUB2API_ACCOUNT_PRIORITY = _clamp_account_priority(
+    _sub2api_setting(
+        "account_priority",
+        os.environ.get("SUB2API_ACCOUNT_PRIORITY", str(DEFAULT_ACCOUNT_PRIORITY)),
+    )
+)
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _as_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _clamp_probe_seconds(value: Any, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = default
+    return max(30, min(parsed, 86400))
+
+
+def _clamp_relogin_retries(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        parsed = 3
+    return max(0, min(parsed, 20))
+
+
+AUTO_PROBE_ENABLED = _as_bool(
+    _sub2api_setting("auto_probe_enabled", _env_flag("AUTO_PROBE_ENABLED", True)),
+    True,
+)
+AUTO_PROBE_MIN_SECONDS = _clamp_probe_seconds(
+    _sub2api_setting(
+        "auto_probe_min_seconds",
+        os.environ.get("AUTO_PROBE_MIN_SECONDS", "180"),
+    ),
+    180,
+)
+AUTO_PROBE_MAX_SECONDS = _clamp_probe_seconds(
+    _sub2api_setting(
+        "auto_probe_max_seconds",
+        os.environ.get("AUTO_PROBE_MAX_SECONDS", "600"),
+    ),
+    600,
+)
+if AUTO_PROBE_MAX_SECONDS < AUTO_PROBE_MIN_SECONDS:
+    AUTO_PROBE_MAX_SECONDS = AUTO_PROBE_MIN_SECONDS
+AUTO_RELOGIN_MAX_RETRIES = _clamp_relogin_retries(
+    _sub2api_setting(
+        "auto_relogin_max_retries",
+        os.environ.get("AUTO_RELOGIN_MAX_RETRIES", "3"),
+    )
+)
+
+
 def _current_sub2api_settings() -> dict:
     return {
         "base": SUB2API_BASE,
@@ -166,6 +328,13 @@ def _current_sub2api_settings() -> dict:
         "select_business": SUB2API_SELECT_BUSINESS,
         "profile_dir": SUB2API_PROFILE_DIR,
         "headless": SUB2API_HEADLESS,
+        "max_concurrent": MAX_CONCURRENT,
+        "account_concurrency": SUB2API_ACCOUNT_CONCURRENCY,
+        "account_priority": SUB2API_ACCOUNT_PRIORITY,
+        "auto_probe_enabled": AUTO_PROBE_ENABLED,
+        "auto_probe_min_seconds": AUTO_PROBE_MIN_SECONDS,
+        "auto_probe_max_seconds": AUTO_PROBE_MAX_SECONDS,
+        "auto_relogin_max_retries": AUTO_RELOGIN_MAX_RETRIES,
     }
 
 
@@ -193,6 +362,13 @@ def _sub2api_public_config() -> dict:
         "select_business": SUB2API_SELECT_BUSINESS,
         "profile_dir": SUB2API_PROFILE_DIR,
         "headless": SUB2API_HEADLESS,
+        "max_concurrent": MAX_CONCURRENT,
+        "account_concurrency": SUB2API_ACCOUNT_CONCURRENCY,
+        "account_priority": SUB2API_ACCOUNT_PRIORITY,
+        "auto_probe_enabled": AUTO_PROBE_ENABLED,
+        "auto_probe_min_seconds": AUTO_PROBE_MIN_SECONDS,
+        "auto_probe_max_seconds": AUTO_PROBE_MAX_SECONDS,
+        "auto_relogin_max_retries": AUTO_RELOGIN_MAX_RETRIES,
         "admin_email": SUB2API_ADMIN_EMAIL,
         "has_admin_token": bool(SUB2API_ADMIN_TOKEN),
         "has_admin_password": bool(SUB2API_ADMIN_PASSWORD),
@@ -213,12 +389,13 @@ class JobStatus(str, Enum):
 class Job:
     __slots__ = (
         "id", "status", "token", "error", "created_at", "finished_at",
-        "email", "metadata", "saved_id",
+        "email", "metadata", "saved_id", "source",
     )
 
-    def __init__(self, job_id: str, email: str = ""):
+    def __init__(self, job_id: str, email: str = "", source: str = "manual"):
         self.id:          str            = job_id
         self.email:       str            = email
+        self.source:      str            = source or "manual"
         self.status:      JobStatus      = JobStatus.PENDING
         self.token:       Optional[str]  = None
         self.error:       Optional[str]  = None
@@ -227,10 +404,40 @@ class Job:
         self.created_at:  float          = time.time()
         self.finished_at: Optional[float] = None
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "Job":
+        job = cls(
+            str(data.get("job_id") or ""),
+            email=str(data.get("email") or ""),
+            source=str(data.get("source") or "manual"),
+        )
+        status = str(data.get("status") or JobStatus.PENDING)
+        try:
+            job.status = JobStatus(status)
+        except ValueError:
+            job.status = JobStatus.FAILED
+        job.token = data.get("token")
+        job.error = data.get("error")
+        metadata = data.get("metadata")
+        job.metadata = metadata if isinstance(metadata, dict) else None
+        saved_id = data.get("saved_id")
+        job.saved_id = str(saved_id) if saved_id else None
+        try:
+            job.created_at = float(data.get("created_at") or time.time())
+        except (TypeError, ValueError):
+            job.created_at = time.time()
+        finished = data.get("finished_at")
+        try:
+            job.finished_at = float(finished) if finished is not None else None
+        except (TypeError, ValueError):
+            job.finished_at = None
+        return job
+
     def to_dict(self) -> dict:
         return {
             "job_id":      self.id,
             "email":       self.email,
+            "source":      self.source,
             "status":      self.status,
             "token":       self.token,
             "error":       self.error,
@@ -242,21 +449,347 @@ class Job:
 
 
 _jobs: dict[str, Job] = {}
-_semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+_job_tasks: set[asyncio.Task] = set()
+
+
+def _persist_jobs() -> None:
+    try:
+        JOB_STORE.save(job.to_dict() for job in _jobs.values())
+    except OSError as exc:
+        print(f"[!] Failed to persist jobs: {exc}")
+
+
+def _restore_jobs() -> None:
+    restored: dict[str, Job] = {}
+    now = time.time()
+    cutoff = now - JOB_TTL
+    for item in JOB_STORE.load():
+        job = Job.from_dict(item)
+        if not job.id or job.created_at < cutoff:
+            continue
+        if job.status in (JobStatus.PENDING, JobStatus.RUNNING):
+            job.status = JobStatus.FAILED
+            job.error = job.error or "Login interrupted by server restart"
+            job.finished_at = job.finished_at or now
+        restored[job.id] = job
+    _jobs.clear()
+    _jobs.update(restored)
+    _persist_jobs()
+
+
+class AdjustableLimiter:
+    """Async limiter whose capacity can change while jobs are running."""
+
+    def __init__(self, limit: int):
+        self.limit = _clamp_max_concurrent(limit)
+        self._in_use = 0
+        self._cond: asyncio.Condition | None = None
+
+    def _condition(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    async def __aenter__(self):
+        cond = self._condition()
+        async with cond:
+            while self._in_use >= self.limit:
+                await cond.wait()
+            self._in_use += 1
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        cond = self._condition()
+        async with cond:
+            self._in_use = max(0, self._in_use - 1)
+            cond.notify_all()
+
+    async def set_limit(self, limit: int) -> None:
+        cond = self._condition()
+        async with cond:
+            self.limit = _clamp_max_concurrent(limit)
+            cond.notify_all()
+
+
+_limiter = AdjustableLimiter(MAX_CONCURRENT)
+
+
+def _spawn_login_job(*args) -> None:
+    task = asyncio.create_task(_run_login_job(*args))
+    _job_tasks.add(task)
+    task.add_done_callback(_job_tasks.discard)
+
+
+def _schedule_notify(event: str, *, email: str = "", message: str = "") -> None:
+    """Fire a notification in the background. Failures never raise to the caller."""
+
+    def _send() -> None:
+        try:
+            NOTIFY_STORE.emit(event, email=email, message=message)
+        except Exception as exc:
+            print(f"[!] Notify failed for {event}: {exc}")
+
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        threading.Thread(target=_send, daemon=True).start()
+        return
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(_send)
+        except Exception as exc:
+            print(f"[!] Notify failed for {event}: {exc}")
+
+    try:
+        task = loop.create_task(_run())
+        _notify_tasks.add(task)
+        task.add_done_callback(_notify_tasks.discard)
+    except Exception as exc:
+        print(f"[!] Notify schedule failed for {event}: {exc}")
+
+
+def _notify_login_result(email: str, *, ok: bool, error: str = "") -> None:
+    if ok:
+        _schedule_notify("login_success", email=email, message="Login succeeded")
+        return
+    _schedule_notify("login_failed", email=email, message=error or "Login failed")
+    if is_banned_login_error(error):
+        _schedule_notify(
+            "account_banned",
+            email=email,
+            message=error or "Account banned or deactivated",
+        )
+
+
+def _email_has_active_job(email: str) -> bool:
+    needle = (email or "").strip().lower()
+    return any(
+        (job.email or "").strip().lower() == needle
+        and job.status in (JobStatus.PENDING, JobStatus.RUNNING)
+        for job in _jobs.values()
+    )
+
+
+def _random_probe_delay() -> float:
+    low = float(AUTO_PROBE_MIN_SECONDS)
+    high = float(max(AUTO_PROBE_MAX_SECONDS, AUTO_PROBE_MIN_SECONDS))
+    return random.uniform(low, high)
+
+
+def _schedule_next_probe(saved_id: str, *, delay: Optional[float] = None) -> None:
+    wait = _random_probe_delay() if delay is None else max(1.0, float(delay))
+    SAVED_ACCOUNTS_STORE.set_next_probe_at(saved_id, time.time() + wait)
+
+
+def _account_auto_relogin_blocked(summary: dict) -> str:
+    return auto_relogin_block_reason(
+        login_error=summary.get("login_error"),
+        attempts=int(summary.get("auto_relogin_attempts") or 0),
+        max_retries=AUTO_RELOGIN_MAX_RETRIES,
+        has_password=bool(summary.get("has_password")),
+    )
+
+
+def _enrich_saved_account(summary: dict) -> dict:
+    item = dict(summary)
+    item["auto_relogin_blocked"] = _account_auto_relogin_blocked(item)
+    item["login_banned"] = is_banned_login_error(item.get("login_error"))
+    return item
+
+
+def _enqueue_saved_relogin(record: dict) -> Optional[str]:
+    """Queue a re-login from stored credentials. Returns the job id, or None."""
+    saved_id = str(record.get("id") or "")
+    creds = SAVED_ACCOUNTS_STORE.credentials(saved_id)
+    if not creds:
+        return None
+    email = str(creds.get("email") or "").strip()
+    password = str(creds.get("password") or "")
+    totp_secret = str(creds.get("totp_secret") or "")
+    if not email or not password:
+        return None
+    if _email_has_active_job(email):
+        return None
+
+    job_id = str(uuid.uuid4())
+    _jobs[job_id] = Job(job_id, email=email, source="auto_relogin")
+    _persist_jobs()
+    try:
+        SAVED_ACCOUNTS_STORE.upsert_credentials(email, password, totp_secret, job_id)
+    except Exception as exc:
+        print(f"[!] Failed to save credentials for auto re-login: {exc}")
+    SAVED_ACCOUNTS_STORE.bump_auto_relogin(saved_id)
+    LOGIN_LOG_STORE.append(
+        email=email,
+        account_id=saved_id,
+        job_id=job_id,
+        step="queued",
+        message="Auto re-login queued after failed liveness probe",
+    )
+    _spawn_login_job(job_id, email, password, totp_secret, False, None, None)
+    _schedule_notify(
+        "auto_relogin",
+        email=email,
+        message="Auto re-login queued after failed liveness probe",
+    )
+    return job_id
+
+
+async def _auto_probe_one(summary: dict) -> None:
+    saved_id = str(summary.get("id") or "")
+    record = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+    if record is None:
+        return
+
+    email = str(record.get("email") or "")
+    login_status = str(record.get("login_status") or "")
+    if login_status == "pending" or _email_has_active_job(email):
+        await asyncio.to_thread(_schedule_next_probe, saved_id)
+        return
+
+    result = await _probe_saved_account(record)
+    await asyncio.to_thread(_schedule_next_probe, saved_id)
+
+    if not probe_needs_relogin(result):
+        return
+
+    fresh = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+    if fresh is None:
+        return
+    summary = SAVED_ACCOUNTS_STORE._summary(fresh)
+    probe_message = ""
+    probe = fresh.get("probe") if isinstance(fresh.get("probe"), dict) else {}
+    probe_message = str(probe.get("message") or "")
+    if is_banned_login_error(summary.get("login_error")) or is_banned_login_error(
+        probe_message
+    ):
+        return
+    if _account_auto_relogin_blocked(summary):
+        return
+    _enqueue_saved_relogin(fresh)
+
+
+async def _auto_probe_due_accounts() -> dict:
+    now = time.time()
+    accounts = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.list)
+    due: list[dict] = []
+    for summary in accounts:
+        saved_id = str(summary.get("id") or "")
+        if not saved_id:
+            continue
+        next_at = summary.get("next_probe_at_ts")
+        try:
+            next_ts = float(next_at) if next_at is not None else None
+        except (TypeError, ValueError):
+            next_ts = None
+        if next_ts is None:
+            await asyncio.to_thread(_schedule_next_probe, saved_id)
+            continue
+        if next_ts <= now:
+            due.append(summary)
+
+    due.sort(key=lambda item: float(item.get("next_probe_at_ts") or 0))
+    probed = 0
+    before_jobs = len(_jobs)
+    for summary in due[: max(1, MAX_CONCURRENT)]:
+        await _auto_probe_one(summary)
+        probed += 1
+    return {
+        "due_count": len(due),
+        "probed_count": probed,
+        "relogin_count": max(0, len(_jobs) - before_jobs),
+    }
+
+
+def _auto_probe_public_status() -> dict:
+    accounts = SAVED_ACCOUNTS_STORE.list()
+    stamps = []
+    for item in accounts:
+        try:
+            if item.get("next_probe_at_ts") is not None:
+                stamps.append(float(item["next_probe_at_ts"]))
+        except (TypeError, ValueError):
+            continue
+    state = auto_probe_snapshot()
+    return {
+        "enabled": AUTO_PROBE_ENABLED,
+        "running": bool(state.get("running")) and AUTO_PROBE_ENABLED,
+        "min_seconds": AUTO_PROBE_MIN_SECONDS,
+        "max_seconds": AUTO_PROBE_MAX_SECONDS,
+        "max_retries": AUTO_RELOGIN_MAX_RETRIES,
+        "account_count": len(accounts),
+        "next_probe_at_ts": min(stamps) if stamps else None,
+        "last_tick_at": state.get("last_tick_at"),
+        "last_error": state.get("last_error") or "",
+        "due_count": state.get("due_count") or 0,
+        "probed_count": state.get("probed_count") or 0,
+        "relogin_count": state.get("relogin_count") or 0,
+    }
+
+
+async def _auto_probe_loop() -> None:
+    mark_loop_started()
+    try:
+        while True:
+            try:
+                if AUTO_PROBE_ENABLED:
+                    result = await _auto_probe_due_accounts()
+                    mark_tick(**result)
+                else:
+                    mark_tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[!] Auto probe loop error: {exc}")
+                mark_tick(error=str(exc))
+            await asyncio.sleep(random.uniform(15, 30))
+    finally:
+        mark_loop_stopped()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    _restore_jobs()
+    task = asyncio.create_task(_auto_probe_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
+
+# Tests replace this object; middleware reads api.AUTH on every request.
+# Lazy-init so importing api (pytest collection) does not generate or persist secrets.
+AUTH: AdminAuth | None = None
 
 app = FastAPI(
     title="ChatGPT Auth Retrieval & CliProxyAPI Admin",
     description=(
         "Submit credentials to retrieve a ChatGPT access token. "
+        "JSON APIs are under /api and require admin login or ADMIN_API_TOKEN, "
+        "except GET /api/health and the auth session endpoints. "
         "Also provides admin endpoints to manage CliProxyAPI config and accounts."
     ),
     version="2.0.0",
+    lifespan=_app_lifespan,
 )
 
-# Mount static assets for admin UI
+install_auth_middleware(app)
+api_router = APIRouter(prefix="/api")
+
+# Mount static assets for admin UI. Prefer the built shadcn frontend when present.
+if (FRONTEND_DIST_DIR / "assets").exists():
+    app.mount(
+        "/admin/assets",
+        StaticFiles(directory=str(FRONTEND_DIST_DIR / "assets")),
+        name="admin-frontend-assets",
+    )
 if ADMIN_UI_DIR.exists():
     app.mount("/admin/static", StaticFiles(directory=str(ADMIN_UI_DIR / "static")), name="admin-static")
 
@@ -282,12 +815,35 @@ async def _run_login_job(
     """
     job = _jobs[job_id]
     job.status = JobStatus.RUNNING
+    _persist_jobs()
+    account_id = SAVED_ACCOUNTS_STORE.account_id(email)
+
+    def _log(step: str, message: str, level: str = "info", extra: Optional[dict] = None) -> None:
+        try:
+            details = extra or {}
+            LOGIN_LOG_STORE.append(
+                email=email,
+                account_id=account_id,
+                job_id=job_id,
+                step=step,
+                message=message,
+                level=level,
+                page_url=str(details.get("page_url") or ""),
+                page_title=str(details.get("page_title") or ""),
+                page_text=str(details.get("page_text") or ""),
+                screenshot_png=details.get("screenshot_png"),
+            )
+        except Exception:
+            pass
 
     def _mark_failed(error: str) -> None:
         try:
             SAVED_ACCOUNTS_STORE.mark_login_failed(email, job_id, error)
         except Exception:
             pass
+        _log("result", error, "error")
+
+    _log("start", "Login job started")
 
     if not SUB2API_ADMIN_TOKEN and not (SUB2API_ADMIN_EMAIL and SUB2API_ADMIN_PASSWORD):
         job.error = (
@@ -297,10 +853,12 @@ async def _run_login_job(
         job.status = JobStatus.FAILED
         job.finished_at = time.time()
         _mark_failed(job.error)
+        _notify_login_result(email, ok=False, error=job.error)
         _evict_old_jobs()
+        _persist_jobs()
         return
 
-    async with _semaphore:
+    async with _limiter:
         try:
             access_token, metadata = await get_chatgpt_token_oauth(
                 email=email,
@@ -319,6 +877,9 @@ async def _run_login_job(
                 ),
                 profile_dir=SUB2API_PROFILE_DIR,
                 headless=SUB2API_HEADLESS,
+                log=_log,
+                account_concurrency=SUB2API_ACCOUNT_CONCURRENCY,
+                account_priority=SUB2API_ACCOUNT_PRIORITY,
             )
 
             job.token = access_token
@@ -334,6 +895,8 @@ async def _run_login_job(
                 # persistence problem on the result.
                 job.metadata = {**(metadata or {}), "save_error": str(exc)}
             job.status = JobStatus.DONE
+            _log("result", "Login succeeded")
+            _notify_login_result(email, ok=True)
 
             if save_to_auth_dir:
                 try:
@@ -350,10 +913,12 @@ async def _run_login_job(
             job.error = str(exc)
             job.status = JobStatus.FAILED
             _mark_failed(job.error)
+            _notify_login_result(email, ok=False, error=job.error)
         finally:
             job.finished_at = time.time()
 
     _evict_old_jobs()
+    _persist_jobs()
 
 
 def _iso_from_unix(value: Any) -> str:
@@ -401,26 +966,11 @@ def _evict_old_jobs() -> None:
     stale = [jid for jid, j in _jobs.items() if j.created_at < cutoff]
     for jid in stale:
         del _jobs[jid]
+    if stale:
+        _persist_jobs()
 
 
 # ── Request / Response models ─────────────────────────────────────────────────
-
-def _parse_credential_line(raw: str) -> tuple[str, str, str]:
-    """Parse a single credential line supporting '----' or '|' delimiters."""
-    line = raw.strip()
-    if not line:
-        return "", "", ""
-    if "----" in line:
-        parts = line.split("----", 2)
-    elif "|" in line:
-        parts = line.split("|", 2)
-    else:
-        return "", "", ""
-    email = parts[0].strip() if len(parts) > 0 else ""
-    password = parts[1].strip() if len(parts) > 1 else ""
-    totp = parts[2].strip() if len(parts) > 2 else ""
-    return email, password, totp
-
 
 class TokenRequest(BaseModel):
     """Submit an email|password|totp or email----password----totp to retrieve a ChatGPT access token."""
@@ -537,9 +1087,43 @@ def _list_auth_files() -> list[dict]:
     return results
 
 
+# ── Auth endpoints ────────────────────────────────────────────────────────────
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@api_router.post("/auth/login", tags=["Auth"], summary="Admin login")
+async def auth_login(payload: LoginRequest, response: Response):
+    auth = live_auth()
+    if not auth.verify_login(payload.username, payload.password):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    session_token, csrf_token = auth.create_session()
+    auth.set_session_cookie(response, session_token)
+    return {
+        "authenticated": True,
+        "username": auth.username,
+        "csrf_token": csrf_token,
+    }
+
+
+@api_router.get("/auth/session", tags=["Auth"], summary="Current admin session")
+async def auth_session(request: Request):
+    return live_auth().session_payload(request)
+
+
+@api_router.post("/auth/logout", tags=["Auth"], summary="Admin logout")
+async def auth_logout(request: Request, response: Response):
+    auth = live_auth()
+    auth.destroy_session(request.cookies.get(COOKIE_NAME))
+    auth.clear_session_cookie(response)
+    return {"authenticated": False}
+
+
 # ── System endpoints ──────────────────────────────────────────────────────────
 
-@app.get("/health", tags=["System"])
+@api_router.get("/health", tags=["System"])
 async def health():
     """Liveness check."""
     return {
@@ -557,7 +1141,7 @@ async def health():
 
 # ── Token endpoints ───────────────────────────────────────────────────────────
 
-@app.post(
+@api_router.post(
     "/token",
     response_model=JobSubmittedResponse,
     status_code=202,
@@ -569,10 +1153,10 @@ async def health():
         "or individual 'email', 'password', 'totp_secret' fields. "
         "Set 'save_to_proxy: true' to automatically persist the token to the cliproxyapi auth-dir. "
         "Optional 'sub2api_group' and 'select_business' override the env defaults. "
-        "Returns a job_id immediately. Poll GET /job/{job_id} until status is `done` or `failed`."
+        "Returns a job_id immediately. Poll GET /api/job/{job_id} until status is `done` or `failed`."
     ),
 )
-async def submit_token_job(request: TokenRequest, background_tasks: BackgroundTasks):
+async def submit_token_job(request: TokenRequest):
     email, password, totp_secret = request.parse()
     if not email or not password:
         raise HTTPException(
@@ -582,6 +1166,7 @@ async def submit_token_job(request: TokenRequest, background_tasks: BackgroundTa
 
     job_id = str(uuid.uuid4())
     _jobs[job_id] = Job(job_id, email=email)
+    _persist_jobs()
     try:
         SAVED_ACCOUNTS_STORE.upsert_credentials(
             email, password, totp_secret or "", job_id
@@ -589,8 +1174,14 @@ async def submit_token_job(request: TokenRequest, background_tasks: BackgroundTa
     except Exception as exc:
         print(f"[!] Failed to save credentials for {email}: {exc}")
 
-    background_tasks.add_task(
-        _run_login_job,
+    LOGIN_LOG_STORE.append(
+        email=email,
+        account_id=SAVED_ACCOUNTS_STORE.account_id(email),
+        job_id=job_id,
+        step="queued",
+        message="Login job queued",
+    )
+    _spawn_login_job(
         job_id,
         email,
         password,
@@ -603,11 +1194,11 @@ async def submit_token_job(request: TokenRequest, background_tasks: BackgroundTa
     return JobSubmittedResponse(
         job_id=job_id,
         status=JobStatus.PENDING,
-        poll_url=f"/job/{job_id}",
+        poll_url=f"/api/job/{job_id}",
     )
 
 
-@app.post(
+@api_router.post(
     "/token/batch",
     response_model=BatchJobSubmittedResponse,
     status_code=202,
@@ -615,24 +1206,23 @@ async def submit_token_job(request: TokenRequest, background_tasks: BackgroundTa
     summary="Submit multiple login jobs",
     description=(
         "Enqueue multiple ChatGPT logins via sub2api OAuth from newline-separated 'credentials' "
-        "(auto-detects 'email----pass----2fa' or 'email|pass|2fa' per line) "
+        "(auto-detects 'email----pass----2fa' or 'email|pass|2fa' per line; "
+        "non-credential lines are skipped) "
         "or an 'accounts' list. Per-account 'sub2api_group' and 'select_business' overrides are supported."
     ),
 )
-async def submit_batch_token_jobs(request: BatchTokenRequest, background_tasks: BackgroundTasks):
+async def submit_batch_token_jobs(request: BatchTokenRequest):
     parsed_accounts: list[tuple[str, str, str, bool, Optional[str], Optional[bool]]] = []
 
     if request.credentials:
-        for idx, raw_line in enumerate(request.credentials.splitlines(), start=1):
+        for raw_line in request.credentials.splitlines():
             line = raw_line.strip()
             if not line:
                 continue
             email, password, totp_secret = _parse_credential_line(line)
             if not email or not password:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Line {idx}: invalid format (expected email----password----2fa or email|password|2fa)",
-                )
+                # Skip notes, headers, and other non-credential lines.
+                continue
             parsed_accounts.append(
                 (email, password, totp_secret, request.save_to_proxy,
                  request.sub2api_group, request.select_business)
@@ -660,14 +1250,21 @@ async def submit_batch_token_jobs(request: BatchTokenRequest, background_tasks: 
     for email, password, totp_secret, save_flag, group, business in parsed_accounts:
         job_id = str(uuid.uuid4())
         _jobs[job_id] = Job(job_id, email=email)
+        _persist_jobs()
         try:
             SAVED_ACCOUNTS_STORE.upsert_credentials(
                 email, password, totp_secret or "", job_id
             )
         except Exception as exc:
             print(f"[!] Failed to save credentials for {email}: {exc}")
-        background_tasks.add_task(
-            _run_login_job,
+        LOGIN_LOG_STORE.append(
+            email=email,
+            account_id=SAVED_ACCOUNTS_STORE.account_id(email),
+            job_id=job_id,
+            step="queued",
+            message="Login job queued",
+        )
+        _spawn_login_job(
             job_id,
             email,
             password,
@@ -680,14 +1277,14 @@ async def submit_batch_token_jobs(request: BatchTokenRequest, background_tasks: 
             JobSubmittedResponse(
                 job_id=job_id,
                 status=JobStatus.PENDING,
-                poll_url=f"/job/{job_id}",
+                poll_url=f"/api/job/{job_id}",
             )
         )
 
     return BatchJobSubmittedResponse(count=len(submitted), jobs=submitted)
 
 
-@app.get(
+@api_router.get(
     "/job/{job_id}",
     tags=["Token"],
     summary="Poll job status",
@@ -700,7 +1297,7 @@ async def get_job(job_id: str):
     return JSONResponse(job.to_dict())
 
 
-@app.delete(
+@api_router.delete(
     "/job/{job_id}",
     tags=["Token"],
     summary="Delete a completed job",
@@ -710,24 +1307,49 @@ async def delete_job(job_id: str):
     job = _jobs.pop(job_id, None)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found or already deleted.")
+    _persist_jobs()
     return {"deleted": job_id}
 
 
-@app.get("/jobs", tags=["Token"], summary="List all jobs")
+@api_router.get("/jobs", tags=["Token"], summary="List all jobs")
 async def list_jobs():
     """Return a summary list of all in-memory jobs."""
     return [j.to_dict() for j in _jobs.values()]
 
 
+@api_router.get(
+    "/admin/auto-probe",
+    tags=["Admin - Auto Probe"],
+    summary="Get background auto-probe task status",
+)
+async def get_auto_probe_status():
+    return await asyncio.to_thread(_auto_probe_public_status)
+
+
+@api_router.post(
+    "/admin/auto-probe/run",
+    tags=["Admin - Auto Probe"],
+    summary="Run one auto-probe cycle now",
+)
+async def run_auto_probe_now():
+    if not AUTO_PROBE_ENABLED:
+        raise HTTPException(status_code=409, detail="Auto probe is paused")
+    result = await _auto_probe_due_accounts()
+    mark_tick(**result)
+    status = await asyncio.to_thread(_auto_probe_public_status)
+    status.update(result)
+    return status
+
+
 # ── Admin: Account management ─────────────────────────────────────────────────
 
-@app.get("/admin/accounts", tags=["Admin - Accounts"], summary="List auth accounts")
+@api_router.get("/admin/accounts", tags=["Admin - Accounts"], summary="List auth accounts")
 async def list_accounts():
     """List all auth JSON files in the cliproxyapi auth-dir."""
     return _list_auth_files()
 
 
-@app.delete("/admin/accounts/{filename}", tags=["Admin - Accounts"], summary="Delete an auth account")
+@api_router.delete("/admin/accounts/{filename}", tags=["Admin - Accounts"], summary="Delete an auth account")
 async def delete_account(filename: str):
     """Remove an auth JSON file from the auth-dir."""
     if not re.match(r"^auth_\d+\.json$", filename):
@@ -739,7 +1361,7 @@ async def delete_account(filename: str):
     return {"deleted": filename}
 
 
-@app.patch("/admin/accounts/{filename}", tags=["Admin - Accounts"], summary="Toggle account disabled state")
+@api_router.patch("/admin/accounts/{filename}", tags=["Admin - Accounts"], summary="Toggle account disabled state")
 async def toggle_account(filename: str, request: Request):
     """Set the 'disabled' field in an auth JSON file."""
     if not re.match(r"^auth_\d+\.json$", filename):
@@ -759,13 +1381,13 @@ async def toggle_account(filename: str, request: Request):
 
 # ── Admin: Config management ──────────────────────────────────────────────────
 
-@app.get("/admin/config", tags=["Admin - Config"], summary="Get full cliproxyapi config")
+@api_router.get("/admin/config", tags=["Admin - Config"], summary="Get full cliproxyapi config")
 async def get_config():
     """Read the full cliproxyapi config.yaml and return it as JSON."""
     return _read_config()
 
 
-@app.put("/admin/config", tags=["Admin - Config"], summary="Write full cliproxyapi config")
+@api_router.put("/admin/config", tags=["Admin - Config"], summary="Write full cliproxyapi config")
 async def put_config(request: Request):
     """Replace the entire cliproxyapi config.yaml with the provided JSON body."""
     body = await request.json()
@@ -773,7 +1395,7 @@ async def put_config(request: Request):
     return {"status": "written", "path": str(CLIPROXY_CONFIG_PATH)}
 
 
-@app.patch("/admin/config", tags=["Admin - Config"], summary="Patch specific config fields")
+@api_router.patch("/admin/config", tags=["Admin - Config"], summary="Patch specific config fields")
 async def patch_config(patch: ConfigPatchRequest):
     """Update specific top-level fields in cliproxyapi config.yaml."""
     cfg = _read_config()
@@ -829,7 +1451,7 @@ async def patch_config(patch: ConfigPatchRequest):
 
 # ── Admin: CliProxyAPI service control ────────────────────────────────────────
 
-@app.get("/admin/cliproxy/status", tags=["Admin - Service"], summary="Get cliproxyapi service status")
+@api_router.get("/admin/cliproxy/status", tags=["Admin - Service"], summary="Get cliproxyapi service status")
 async def cliproxy_status():
     """Check whether the cliproxyapi systemd user service is running."""
     try:
@@ -854,7 +1476,7 @@ async def cliproxy_status():
         return {"active": "unknown", "running": False, "error": str(e)}
 
 
-@app.post("/admin/cliproxy/restart", tags=["Admin - Service"], summary="Restart cliproxyapi service")
+@api_router.post("/admin/cliproxy/restart", tags=["Admin - Service"], summary="Restart cliproxyapi service")
 async def cliproxy_restart():
     """Restart the cliproxyapi systemd user service to reload config."""
     try:
@@ -869,7 +1491,7 @@ async def cliproxy_restart():
         return {"status": "error", "error": str(e)}
 
 
-@app.post("/admin/cliproxy/start", tags=["Admin - Service"], summary="Start cliproxyapi service")
+@api_router.post("/admin/cliproxy/start", tags=["Admin - Service"], summary="Start cliproxyapi service")
 async def cliproxy_start():
     """Start the cliproxyapi systemd user service."""
     try:
@@ -884,7 +1506,7 @@ async def cliproxy_start():
         return {"status": "error", "error": str(e)}
 
 
-@app.post("/admin/cliproxy/stop", tags=["Admin - Service"], summary="Stop cliproxyapi service")
+@api_router.post("/admin/cliproxy/stop", tags=["Admin - Service"], summary="Stop cliproxyapi service")
 async def cliproxy_stop():
     """Stop the cliproxyapi systemd user service."""
     try:
@@ -899,7 +1521,7 @@ async def cliproxy_stop():
         return {"status": "error", "error": str(e)}
 
 
-@app.post("/admin/cliproxy/enable", tags=["Admin - Service"], summary="Enable cliproxyapi service on boot")
+@api_router.post("/admin/cliproxy/enable", tags=["Admin - Service"], summary="Enable cliproxyapi service on boot")
 async def cliproxy_enable():
     """Enable the cliproxyapi systemd user service to start on boot."""
     try:
@@ -925,6 +1547,13 @@ class Sub2APIConfigUpdate(BaseModel):
     select_business: Optional[bool] = None
     profile_dir: Optional[str] = None
     headless: Optional[bool] = None
+    max_concurrent: Optional[int] = None
+    account_concurrency: Optional[int] = None
+    account_priority: Optional[int] = None
+    auto_probe_enabled: Optional[bool] = None
+    auto_probe_min_seconds: Optional[int] = None
+    auto_probe_max_seconds: Optional[int] = None
+    auto_relogin_max_retries: Optional[int] = None
     admin_token: Optional[str] = None
     admin_email: Optional[str] = None
     admin_password: Optional[str] = None
@@ -932,19 +1561,22 @@ class Sub2APIConfigUpdate(BaseModel):
     clear_admin_password: bool = False
 
 
-@app.get("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Get sub2api backend config")
+@api_router.get("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Get sub2api backend config")
 async def get_sub2api_config():
     """Return non-sensitive sub2api backend configuration."""
     return _sub2api_public_config()
 
 
-@app.put("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Update sub2api backend config")
-@app.patch("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Update sub2api backend config")
+@api_router.put("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Update sub2api backend config")
+@api_router.patch("/admin/sub2api/config", tags=["Admin - sub2api"], summary="Update sub2api backend config")
 async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     """Update sub2api settings at runtime and persist them under data/."""
     global SUB2API_BASE, SUB2API_ADMIN_TOKEN, SUB2API_ADMIN_EMAIL, SUB2API_ADMIN_PASSWORD
     global SUB2API_GROUP_NAME, SUB2API_REDIRECT_URI, SUB2API_SELECT_BUSINESS
-    global SUB2API_PROFILE_DIR, SUB2API_HEADLESS
+    global SUB2API_PROFILE_DIR, SUB2API_HEADLESS, MAX_CONCURRENT
+    global SUB2API_ACCOUNT_CONCURRENCY, SUB2API_ACCOUNT_PRIORITY
+    global AUTO_PROBE_ENABLED, AUTO_PROBE_MIN_SECONDS, AUTO_PROBE_MAX_SECONDS
+    global AUTO_RELOGIN_MAX_RETRIES
 
     base = SUB2API_BASE
     if patch.base is not None:
@@ -975,6 +1607,43 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     headless = (
         SUB2API_HEADLESS if patch.headless is None else bool(patch.headless)
     )
+    max_concurrent = (
+        MAX_CONCURRENT
+        if patch.max_concurrent is None
+        else _clamp_max_concurrent(patch.max_concurrent)
+    )
+    account_concurrency = (
+        SUB2API_ACCOUNT_CONCURRENCY
+        if patch.account_concurrency is None
+        else _clamp_account_concurrency(patch.account_concurrency)
+    )
+    account_priority = (
+        SUB2API_ACCOUNT_PRIORITY
+        if patch.account_priority is None
+        else _clamp_account_priority(patch.account_priority)
+    )
+    auto_probe_enabled = (
+        AUTO_PROBE_ENABLED
+        if patch.auto_probe_enabled is None
+        else bool(patch.auto_probe_enabled)
+    )
+    auto_probe_min_seconds = (
+        AUTO_PROBE_MIN_SECONDS
+        if patch.auto_probe_min_seconds is None
+        else _clamp_probe_seconds(patch.auto_probe_min_seconds, AUTO_PROBE_MIN_SECONDS)
+    )
+    auto_probe_max_seconds = (
+        AUTO_PROBE_MAX_SECONDS
+        if patch.auto_probe_max_seconds is None
+        else _clamp_probe_seconds(patch.auto_probe_max_seconds, AUTO_PROBE_MAX_SECONDS)
+    )
+    if auto_probe_max_seconds < auto_probe_min_seconds:
+        auto_probe_max_seconds = auto_probe_min_seconds
+    auto_relogin_max_retries = (
+        AUTO_RELOGIN_MAX_RETRIES
+        if patch.auto_relogin_max_retries is None
+        else _clamp_relogin_retries(patch.auto_relogin_max_retries)
+    )
     profile_dir = (
         SUB2API_PROFILE_DIR
         if patch.profile_dir is None
@@ -1004,6 +1673,14 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     SUB2API_SELECT_BUSINESS = select_business
     SUB2API_HEADLESS = headless
     SUB2API_PROFILE_DIR = profile_dir
+    MAX_CONCURRENT = max_concurrent
+    SUB2API_ACCOUNT_CONCURRENCY = account_concurrency
+    SUB2API_ACCOUNT_PRIORITY = account_priority
+    AUTO_PROBE_ENABLED = auto_probe_enabled
+    AUTO_PROBE_MIN_SECONDS = auto_probe_min_seconds
+    AUTO_PROBE_MAX_SECONDS = auto_probe_max_seconds
+    AUTO_RELOGIN_MAX_RETRIES = auto_relogin_max_retries
+    await _limiter.set_limit(max_concurrent)
     SUB2API_ADMIN_TOKEN = admin_token
     SUB2API_ADMIN_EMAIL = admin_email
     SUB2API_ADMIN_PASSWORD = admin_password
@@ -1017,7 +1694,129 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     return _sub2api_public_config()
 
 
-@app.get("/admin/sub2api/groups", tags=["Admin - sub2api"], summary="List sub2api groups")
+# ── Admin: notifications ──────────────────────────────────────────────────────
+
+class NotifyTestRequest(BaseModel):
+    channel: Optional[str] = "all"
+    enabled: Optional[bool] = None
+    webhook: Optional[dict] = None
+    wecom: Optional[dict] = None
+    email: Optional[dict] = None
+    events: Optional[dict] = None
+
+
+@api_router.get("/admin/notify/config", tags=["Admin - Notify"], summary="Get notify config")
+async def get_notify_config():
+    """Return non-sensitive notification settings."""
+    return NOTIFY_STORE.public_config()
+
+
+@api_router.put("/admin/notify/config", tags=["Admin - Notify"], summary="Update notify config")
+@api_router.patch("/admin/notify/config", tags=["Admin - Notify"], summary="Update notify config")
+async def update_notify_config(payload: dict):
+    """Save notification channels and event filters. Blank secrets keep the saved value."""
+    try:
+        NOTIFY_STORE.apply_patch(payload or {})
+        await asyncio.to_thread(NOTIFY_STORE.persist)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save notify config: {exc}")
+    return NOTIFY_STORE.public_config()
+
+
+@api_router.post("/admin/notify/test", tags=["Admin - Notify"], summary="Send a test notification")
+async def test_notify(payload: Optional[NotifyTestRequest] = None):
+    """Send a test message through the selected configured channel(s)."""
+    channel = "all"
+    draft = None
+    if payload is not None:
+        if payload.channel:
+            channel = payload.channel
+        draft = payload.model_dump(exclude_none=True)
+        draft.pop("channel", None)
+        if not draft:
+            draft = None
+    try:
+        result = await asyncio.to_thread(NOTIFY_STORE.send_test, channel, draft)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return result
+
+
+def _sub2api_configured() -> bool:
+    return bool(SUB2API_ADMIN_TOKEN or (SUB2API_ADMIN_EMAIL and SUB2API_ADMIN_PASSWORD))
+
+
+def _probe_sub2api_backend() -> dict:
+    """Check that the configured sub2api backend is reachable and admin auth works."""
+    started = time.time()
+    result = {
+        "ok": False,
+        "configured": _sub2api_configured(),
+        "reachable": False,
+        "authenticated": False,
+        "latency_ms": None,
+        "base": SUB2API_BASE,
+        "group_count": 0,
+        "default_group": SUB2API_GROUP_NAME,
+        "default_available": False,
+        "error": None,
+    }
+    if not result["configured"]:
+        result["error"] = "sub2api backend is not configured"
+        result["latency_ms"] = int((time.time() - started) * 1000)
+        return result
+
+    try:
+        client = Sub2APIClient(SUB2API_BASE, SUB2API_ADMIN_TOKEN)
+        if not SUB2API_ADMIN_TOKEN:
+            client.login(SUB2API_ADMIN_EMAIL, SUB2API_ADMIN_PASSWORD)
+        groups = client.list_groups()
+    except Exception as exc:
+        message = str(exc).strip() or type(exc).__name__
+        result["error"] = message[:300]
+        lowered = message.lower()
+        network = any(
+            marker in lowered
+            for marker in (
+                "request failed",
+                "timed out",
+                "timeout",
+                "connection",
+                "name or service not known",
+                "nodename nor servname",
+                "failed to establish",
+            )
+        )
+        result["reachable"] = not network
+        result["latency_ms"] = int((time.time() - started) * 1000)
+        return result
+
+    configured_name = SUB2API_GROUP_NAME.strip().lower()
+    result.update(
+        {
+            "ok": True,
+            "reachable": True,
+            "authenticated": True,
+            "group_count": len(groups),
+            "default_available": any(
+                str(group.get("name") or "").strip().lower() == configured_name
+                for group in groups
+            ),
+            "latency_ms": int((time.time() - started) * 1000),
+        }
+    )
+    return result
+
+
+@api_router.post("/admin/sub2api/probe", tags=["Admin - sub2api"], summary="Probe sub2api backend")
+async def probe_sub2api_backend():
+    """Check sub2api reachability and admin authentication. Never returns secrets."""
+    return await asyncio.to_thread(_probe_sub2api_backend)
+
+
+@api_router.get("/admin/sub2api/groups", tags=["Admin - sub2api"], summary="List sub2api groups")
 async def get_sub2api_groups():
     """List sub2api groups so the admin UI can bind new accounts to a valid one."""
     if not SUB2API_ADMIN_TOKEN and not (SUB2API_ADMIN_EMAIL and SUB2API_ADMIN_PASSWORD):
@@ -1054,17 +1853,81 @@ async def get_sub2api_groups():
 
 # ── Admin: saved accounts (sub2api export) ────────────────────────────────────
 
-@app.get(
+@api_router.get(
     "/admin/saved-accounts",
     tags=["Admin - Saved Accounts"],
     summary="List saved login results",
 )
 async def list_saved_accounts():
     """Return summaries (without tokens) of every saved login result."""
-    return {"accounts": SAVED_ACCOUNTS_STORE.list()}
+    return {
+        "accounts": [
+            _enrich_saved_account(item) for item in SAVED_ACCOUNTS_STORE.list()
+        ]
+    }
 
 
-@app.get(
+def _ensure_login_logs_seeded() -> None:
+    if LOGIN_LOG_STORE.is_empty():
+        LOGIN_LOG_STORE.seed_from_accounts(SAVED_ACCOUNTS_STORE.list())
+
+
+@api_router.get(
+    "/admin/logs",
+    tags=["Admin - Logs"],
+    summary="List login logs",
+)
+async def list_login_logs(
+    account_id: str = "",
+    email: str = "",
+    job_id: str = "",
+    limit: int = 200,
+):
+    """Return newest login logs. Optional filters: account_id, email, job_id."""
+    await asyncio.to_thread(_ensure_login_logs_seeded)
+    entries = await asyncio.to_thread(
+        LOGIN_LOG_STORE.list,
+        account_id=account_id,
+        email=email,
+        job_id=job_id,
+        limit=limit,
+    )
+    return {"logs": entries, "count": len(entries)}
+
+
+@api_router.get(
+    "/admin/saved-accounts/{saved_id}/logs",
+    tags=["Admin - Logs"],
+    summary="List login logs for one saved account",
+)
+async def list_saved_account_logs(saved_id: str, limit: int = 200):
+    record = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Saved account not found")
+    await asyncio.to_thread(_ensure_login_logs_seeded)
+    entries = await asyncio.to_thread(
+        LOGIN_LOG_STORE.list, account_id=saved_id, limit=limit
+    )
+    return {"id": saved_id, "email": record.get("email"), "logs": entries, "count": len(entries)}
+
+
+@api_router.get(
+    "/admin/logs/{log_id}/screenshot",
+    tags=["Admin - Logs"],
+    summary="Download a login failure screenshot",
+)
+async def get_login_log_screenshot(log_id: str):
+    """Return the PNG captured when a login failed on the OpenAI page."""
+    entry = await asyncio.to_thread(LOGIN_LOG_STORE.get, log_id)
+    if entry is None or not entry.get("screenshot"):
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    path = await asyncio.to_thread(LOGIN_LOG_STORE.screenshot_path, entry["screenshot"])
+    if path is None or not path.is_file():
+        raise HTTPException(status_code=404, detail="Screenshot not found")
+    return FileResponse(path, media_type="image/png")
+
+
+@api_router.get(
     "/admin/saved-accounts/{saved_id}/export",
     tags=["Admin - Saved Accounts"],
     summary="Export a saved account as sub2api-format JSON",
@@ -1080,7 +1943,7 @@ async def export_saved_account(saved_id: str):
     return JSONResponse(payload)
 
 
-@app.delete(
+@api_router.delete(
     "/admin/saved-accounts/{saved_id}",
     tags=["Admin - Saved Accounts"],
     summary="Delete a saved login result",
@@ -1093,7 +1956,7 @@ async def delete_saved_account(saved_id: str):
     return {"status": "deleted", "id": saved_id}
 
 
-@app.get(
+@api_router.get(
     "/admin/saved-accounts/{saved_id}/credentials",
     tags=["Admin - Saved Accounts"],
     summary="Get the original saved credentials of an account",
@@ -1114,10 +1977,16 @@ async def _probe_saved_account(record: dict) -> dict:
         metadata.get("expires_at"),
     )
     await asyncio.to_thread(SAVED_ACCOUNTS_STORE.update_probe, record["id"], result)
+    if str(result.get("status") or "") == "dead":
+        _schedule_notify(
+            "probe_dead",
+            email=str(record.get("email") or ""),
+            message=str(result.get("message") or "Token is dead"),
+        )
     return result
 
 
-@app.post(
+@api_router.post(
     "/admin/saved-accounts/{saved_id}/probe",
     tags=["Admin - Saved Accounts"],
     summary="Probe whether a saved account's token is still alive",
@@ -1130,7 +1999,7 @@ async def probe_saved_account(saved_id: str):
     return {"id": saved_id, "probe": result}
 
 
-@app.post(
+@api_router.post(
     "/admin/saved-accounts/probe-all",
     tags=["Admin - Saved Accounts"],
     summary="Probe all saved accounts",
@@ -1153,11 +2022,37 @@ async def probe_all_saved_accounts():
 
 # ── Admin UI ──────────────────────────────────────────────────────────────────
 
+def _admin_favicon_response():
+    for name, media_type in (
+        ("favicon.svg", "image/svg+xml"),
+        ("vite.svg", "image/svg+xml"),
+    ):
+        icon = FRONTEND_DIST_DIR / name
+        if icon.exists():
+            return FileResponse(icon, media_type=media_type)
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+@app.get("/favicon.svg", include_in_schema=False)
+@app.get("/admin/favicon.ico", include_in_schema=False)
+@app.get("/admin/favicon.svg", include_in_schema=False)
+@app.get("/admin/vite.svg", include_in_schema=False)
+async def admin_favicon():
+    return _admin_favicon_response()
+
+
 @app.get("/admin", response_class=HTMLResponse, tags=["Admin UI"], include_in_schema=False)
 @app.get("/admin/", response_class=HTMLResponse, tags=["Admin UI"], include_in_schema=False)
 async def admin_ui():
     """Serve the admin dashboard."""
+    dist_index = FRONTEND_DIST_DIR / "index.html"
+    if dist_index.exists():
+        return HTMLResponse(dist_index.read_text())
     index = ADMIN_UI_DIR / "index.html"
     if not index.exists():
         return HTMLResponse("<h1>Admin UI not found</h1><p>admin_ui/index.html is missing.</p>", status_code=404)
     return HTMLResponse(index.read_text())
+
+
+app.include_router(api_router)

@@ -1,0 +1,16 @@
+.git
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+.pytest_cache
+data
+.tmp_sub2api_profiles
+frontend/node_modules
+frontend/dist
+admin_ui/.DS_Store
+未命名
+*.log
+.env
+*.env

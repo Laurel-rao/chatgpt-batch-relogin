@@ -21,8 +21,10 @@ structure, so it can be imported through sub2api's "Import Data" dialog:
           "platform": "openai",
           "type": "oauth",
           "credentials": {"access_token": "...", "refresh_token": "...", ...},
-          "concurrency": 0,
-          "priority": 0
+          "concurrency": 10,
+          "priority": 1,
+          "rate_multiplier": 1,
+          "load_factor": 10
         }
       ]
     }
@@ -40,7 +42,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from oauth_core import build_account_credentials
+from oauth_core import (
+    DEFAULT_ACCOUNT_CONCURRENCY,
+    DEFAULT_ACCOUNT_LOAD_FACTOR,
+    DEFAULT_ACCOUNT_PRIORITY,
+    DEFAULT_ACCOUNT_RATE_MULTIPLIER,
+    build_account_credentials,
+)
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
@@ -81,6 +89,12 @@ def parse_timestamp(value: Any) -> Optional[int]:
     return None
 
 
+def _positive_number(value: Any, default: int | float, *, as_int: bool = True):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return int(default) if as_int else default
+    return int(value) if as_int else float(value)
+
+
 def build_sub2api_export(record: dict, *, now: Optional[float] = None) -> dict:
     """Build a one-account payload in sub2api's admin export format."""
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
@@ -102,12 +116,20 @@ def build_sub2api_export(record: dict, *, now: Optional[float] = None) -> dict:
         "credentials": credentials,
     }
 
-    concurrency = metadata.get("sub2api_account_concurrency")
-    priority = metadata.get("sub2api_account_priority")
-    account["concurrency"] = (
-        int(concurrency) if isinstance(concurrency, (int, float)) else 0
+    account["concurrency"] = _positive_number(
+        metadata.get("sub2api_account_concurrency"), DEFAULT_ACCOUNT_CONCURRENCY
     )
-    account["priority"] = int(priority) if isinstance(priority, (int, float)) else 0
+    account["priority"] = _positive_number(
+        metadata.get("sub2api_account_priority"), DEFAULT_ACCOUNT_PRIORITY
+    )
+    account["rate_multiplier"] = _positive_number(
+        metadata.get("sub2api_account_rate_multiplier"),
+        DEFAULT_ACCOUNT_RATE_MULTIPLIER,
+        as_int=False,
+    )
+    account["load_factor"] = _positive_number(
+        metadata.get("sub2api_account_load_factor"), DEFAULT_ACCOUNT_LOAD_FACTOR
+    )
 
     stored_extra = metadata.get("sub2api_account_extra")
     if isinstance(stored_extra, dict) and stored_extra:
@@ -200,6 +222,8 @@ class SavedAccountStore:
             "job_id": record.get("job_id"),
             "login_status": record.get("login_status") or "unknown",
             "login_error": record.get("login_error"),
+            "auto_relogin_attempts": int(record.get("auto_relogin_attempts") or 0),
+            "next_probe_at_ts": record.get("next_probe_at_ts"),
             "last_login_at": record.get("last_login_at"),
             "last_login_at_ts": record.get("last_login_at_ts"),
             "has_login": bool(metadata.get("access_token")),
@@ -319,6 +343,7 @@ class SavedAccountStore:
             now = time.time()
             record["login_status"] = "success"
             record["login_error"] = None
+            record["auto_relogin_attempts"] = 0
             record["last_login_at"] = _utc_iso(now)
             record["last_login_at_ts"] = now
             record["metadata"] = metadata or {}
@@ -341,6 +366,25 @@ class SavedAccountStore:
             record["updated_at_ts"] = now
             self._write(record)
             return self._summary(record)
+
+    def set_next_probe_at(self, saved_id: str, next_probe_at_ts: float) -> Optional[dict]:
+        with self._lock:
+            record = self.get(saved_id)
+            if record is None:
+                return None
+            record["next_probe_at_ts"] = float(next_probe_at_ts)
+            self._write(record)
+            return self._summary(record)
+
+    def bump_auto_relogin(self, saved_id: str) -> int:
+        with self._lock:
+            record = self.get(saved_id)
+            if record is None:
+                return 0
+            attempts = int(record.get("auto_relogin_attempts") or 0) + 1
+            record["auto_relogin_attempts"] = attempts
+            self._write(record)
+            return attempts
 
     def update_probe(self, saved_id: str, probe: dict) -> Optional[dict]:
         with self._lock:

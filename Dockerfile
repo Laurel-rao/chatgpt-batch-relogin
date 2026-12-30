@@ -1,3 +1,12 @@
+# ─── Frontend build ─────────────────────────────────────────────────────────
+FROM node:22-bookworm-slim AS frontend
+WORKDIR /frontend
+RUN corepack enable
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY frontend/ ./
+RUN pnpm build
+
 # ─── Base image ─────────────────────────────────────────────────────────────
 FROM python:3.11-slim
 
@@ -48,8 +57,17 @@ COPY browser_core.py .
 COPY oauth_core.py .
 COPY account_store.py .
 COPY account_probe.py .
+COPY auth.py .
+COPY login_log.py .
+COPY credential_parse.py .
+COPY job_store.py .
+COPY notify.py .
+COPY auto_relogin.py .
+COPY auto_probe_runtime.py .
 COPY api.py .
 COPY get_token.py .
+COPY admin_ui/ ./admin_ui/
+COPY --from=frontend /frontend/dist ./frontend/dist/
 
 # ─── Python dependencies + browser drivers ───────────────────────────────────
 # SeleniumBase patched chromedriver (kept for backward compatibility).

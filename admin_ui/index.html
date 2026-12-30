@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ChatGPT Auth · Admin Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/admin/favicon.svg" />
   <meta name="description" content="Admin dashboard for ChatGPT Auth Retrieval and CliProxyAPI management" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -11,7 +12,35 @@
   <link rel="stylesheet" href="/admin/static/style.css" />
 </head>
 <body>
-  <div class="app">
+  <div class="login-screen" id="login-screen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="logo-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <path d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="login-title">Auth Admin</div>
+          <div class="login-subtitle">Sign in to manage the auth retrieval system</div>
+        </div>
+      </div>
+      <form class="login-form" id="login-form" autocomplete="on">
+        <div class="form-group">
+          <label class="form-label" for="login-username">Username</label>
+          <input type="text" class="form-input" id="login-username" name="username" placeholder="admin" autocomplete="username" />
+        </div>
+        <div class="form-group">
+          <label class="form-label" for="login-password">Password</label>
+          <input type="password" class="form-input" id="login-password" name="password" placeholder="Password" autocomplete="current-password" />
+        </div>
+        <div class="login-error" id="login-error" hidden></div>
+        <button class="btn btn-primary login-submit" type="submit" id="login-btn">Sign in</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="app" id="app" hidden>
     <!-- Sidebar -->
     <nav class="sidebar" id="sidebar">
       <div class="sidebar-header">
@@ -83,6 +112,10 @@
             </svg>
             Refresh
           </button>
+          <div class="session-user" id="session-user">
+            <span class="session-username" id="session-username"></span>
+            <button class="btn btn-ghost btn-sm" type="button" onclick="logout()" id="logout-btn">Logout</button>
+          </div>
           <div class="api-status">
             <div class="status-dot status-ok" id="api-dot"></div>
             <span id="api-status-text">API Online</span>

@@ -7,7 +7,15 @@ from oauth_core import (
     Sub2APIClient,
     Sub2APIError,
     build_account_credentials,
+    chrome_user_agent_without_headless,
+    cloudflare_challenge_text,
+    choose_workspace_label,
+    identity_model_mapping,
+    is_workspace_picker,
+    login_block_reason,
     parse_callback,
+    sanitize_page_url,
+    summarize_openai_page,
 )
 
 
@@ -185,7 +193,14 @@ def test_build_account_credentials_skips_empty_values():
 
 def test_create_account_payload_and_group_binding():
     client = client_with([
-        FakeResponse(envelope({"id": 42, "name": "user@example.com", "platform": "openai"}))
+        FakeResponse(envelope({"id": 42, "name": "user@example.com", "platform": "openai", "concurrency": 10, "priority": 1})),
+        FakeResponse(envelope([
+            {"id": "gpt-6-sol", "object": "model"},
+            {"id": "gpt-image-1"},
+            {"id": "gpt-*"},
+            " ",
+        ])),
+        FakeResponse(envelope({"id": 42, "name": "user@example.com", "concurrency": 10, "priority": 1, "load_factor": 10, "rate_multiplier": 1})),
     ])
     account = client.create_account(
         {"access_token": "at", "email": "user@example.com", "expires_at": 1700000000},
@@ -193,15 +208,36 @@ def test_create_account_payload_and_group_binding():
     )
 
     assert account["id"] == 42
-    call = client.session.calls[0]
-    assert call["method"] == "POST"
-    assert call["url"] == "https://sub2api.example/api/v1/admin/accounts"
-    assert call["json"]["name"] == "user@example.com"
-    assert call["json"]["platform"] == "openai"
-    assert call["json"]["type"] == "oauth"
-    assert call["json"]["group_ids"] == [3]
-    assert call["json"]["credentials"]["access_token"] == "at"
-    assert call["json"]["credentials"]["expires_at"] == "2023-11-14T22:13:20Z"
+    create_call, models_call, update_call = client.session.calls
+    assert create_call["method"] == "POST"
+    assert create_call["url"] == "https://sub2api.example/api/v1/admin/accounts"
+    assert create_call["json"]["name"] == "user@example.com"
+    assert create_call["json"]["platform"] == "openai"
+    assert create_call["json"]["type"] == "oauth"
+    assert create_call["json"]["group_ids"] == [3]
+    assert create_call["json"]["concurrency"] == 10
+    assert create_call["json"]["priority"] == 1
+    assert create_call["json"]["rate_multiplier"] == 1
+    assert create_call["json"]["load_factor"] == 10
+    assert create_call["json"]["credentials"]["access_token"] == "at"
+    assert create_call["json"]["credentials"]["expires_at"] == "2023-11-14T22:13:20Z"
+    assert models_call["method"] == "GET"
+    assert models_call["url"] == "https://sub2api.example/api/v1/admin/accounts/42/models"
+    assert update_call["method"] == "PUT"
+    assert update_call["json"]["credentials"]["model_mapping"] == {
+        "gpt-6-sol": "gpt-6-sol",
+        "gpt-image-1": "gpt-image-1",
+    }
+    assert account["credentials"]["model_mapping"]["gpt-6-sol"] == "gpt-6-sol"
+
+
+def test_identity_model_mapping_keeps_exact_ids():
+    assert identity_model_mapping([
+        {"id": "gpt-6-sol"},
+        {"id": "gpt-*"},
+        {"name": "ignored"},
+        "codex-auto-review",
+    ]) == {"gpt-6-sol": "gpt-6-sol", "codex-auto-review": "codex-auto-review"}
 
 
 def test_get_group_id_is_case_insensitive_and_lists_groups_on_error():
@@ -253,6 +289,110 @@ def test_callback_watcher_captures_only_matching_callbacks():
     error_watcher = CallbackWatcher("http://localhost:1455/auth/callback")
     error_watcher.capture("http://localhost:1455/auth/callback?error=access_denied")
     assert error_watcher.url.endswith("error=access_denied")
+
+
+def test_chrome_user_agent_without_headless_matches_headed_chrome():
+    headed = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+    )
+    headless = headed.replace("Chrome/159.0.0.0", "HeadlessChrome/159.0.0.0")
+    assert chrome_user_agent_without_headless(headless) == headed
+    assert chrome_user_agent_without_headless(headed) == headed
+
+
+def test_cloudflare_challenge_text_matches_current_interstitial():
+    assert cloudflare_challenge_text(
+        "Just a moment...",
+        "auth.openai.com Performing security verification "
+        "This website uses a security service to protect against malicious bots.",
+    )
+    assert cloudflare_challenge_text("", "Checking your browser before accessing")
+    assert not cloudflare_challenge_text(
+        "Welcome back - OpenAI",
+        "Welcome back Email address Continue",
+    )
+
+
+def test_login_block_reason_detects_deleted_or_deactivated_account():
+    reason = login_block_reason(
+        "Authentication Error - OpenAI",
+        "Authentication Error\n"
+        "You do not have an account because it has been deleted or deactivated. "
+        "If you believe this was an error, please contact us through our help "
+        "center at help.openai.com.\n"
+        "Try again",
+    )
+    assert reason == "OpenAI account has been deleted or deactivated"
+
+
+def test_login_block_reason_surfaces_other_authentication_errors():
+    reason = login_block_reason(
+        "Authentication Error - OpenAI",
+        "Authentication Error\nSomething went wrong while signing you in.\nTry again",
+    )
+    assert reason == "OpenAI authentication error: Something went wrong while signing you in."
+
+
+def test_login_block_reason_ignores_normal_mfa_page():
+    assert (
+        login_block_reason(
+            "Check your authenticator app - OpenAI",
+            "Enter the code from your authenticator app",
+        )
+        is None
+    )
+
+
+def test_login_block_reason_detects_email_verification_page():
+    reason = login_block_reason(
+        "Check your inbox - OpenAI",
+        "Check your inbox\n"
+        "Enter the verification code we just sent to user@example.com\n"
+        "Code\nIncorrect code\nResend email",
+        "https://auth.openai.com/email-verification",
+    )
+    assert reason == "OpenAI requires an email verification code"
+
+
+def test_workspace_picker_is_not_a_terminal_login_error():
+    title = "Sign in to Codex with ChatGPT - OpenAI"
+    body = (
+        "user@example.com\n"
+        "Select a workspace\n"
+        "Business Workspace\n"
+        "Personal account\n"
+        "Cancel\n"
+        "Continue\n"
+    )
+    url = "https://auth.openai.com/sign-in-with-chatgpt/codex/consent"
+    assert is_workspace_picker(title, body, url)
+    assert login_block_reason(title, body, url) is None
+    assert choose_workspace_label(
+        ["Business Workspace", "Personal account", "Continue", "Cancel"],
+        prefer_business=True,
+    ) == "Business Workspace"
+    assert choose_workspace_label(
+        ["Business Workspace", "Personal account"],
+        prefer_business=False,
+    ) == "Personal account"
+
+
+def test_summarize_openai_page_keeps_visible_copy_without_query_secrets():
+    info = summarize_openai_page(
+        "Check your authenticator app - OpenAI",
+        "Check your authenticator app\n"
+        "Enter the code from your authenticator app\n"
+        "Incorrect code. Try again.\n"
+        "Continue\n",
+        "https://auth.openai.com/mfa-challenge/abc?code=secret&state=xyz",
+    )
+    assert info["page_url"] == "https://auth.openai.com/mfa-challenge/abc"
+    assert "secret" not in info["page_url"]
+    assert "Check your authenticator app" in info["page_title"]
+    assert "Incorrect code" in info["page_text"]
+    assert "Continue" not in info["page_text"]
+    assert sanitize_page_url("chrome-error://chromewebdata/") == "chrome-error://chromewebdata/"
 
 
 def test_network_error_is_wrapped():

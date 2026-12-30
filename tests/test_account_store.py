@@ -25,6 +25,9 @@ def sample_metadata():
         "sub2api_group_name": "ITO",
         "sub2api_account_concurrency": 5,
         "sub2api_account_priority": 1,
+        "sub2api_account_rate_multiplier": 1,
+        "sub2api_account_load_factor": 10,
+        "model_mapping": {"gpt-6-sol": "gpt-6-sol"},
         "sub2api_account_expires_at": 1800000000,
         "sub2api_account_auto_pause_on_expired": True,
     }
@@ -50,6 +53,8 @@ def test_build_sub2api_export_shape():
     assert account["type"] == "oauth"
     assert account["concurrency"] == 5
     assert account["priority"] == 1
+    assert account["rate_multiplier"] == 1
+    assert account["load_factor"] == 10
     assert account["expires_at"] == 1800000000
     assert account["auto_pause_on_expired"] is True
     assert account["extra"] == {"email": "user@example.com"}
@@ -61,6 +66,7 @@ def test_build_sub2api_export_shape():
         "email": "user@example.com",
         "chatgpt_account_id": "acct-1",
         "plan_type": "plus",
+        "model_mapping": {"gpt-6-sol": "gpt-6-sol"},
     }
 
 
@@ -135,6 +141,7 @@ def test_mark_login_success_updates_profile_and_resets_probe(tmp_path):
     assert summary["id"] == created["id"]
     assert summary["login_status"] == "success"
     assert summary["login_error"] is None
+    assert summary["auto_relogin_attempts"] == 0
     assert summary["has_login"] is True
     assert summary["has_password"] is True
     assert summary["has_totp"] is True
@@ -170,6 +177,23 @@ def test_mark_login_failed_keeps_credentials_and_last_login_info(tmp_path):
     assert summary["has_password"] is True
     assert store.credentials(created["id"])["password"] == "pw"
     assert store.export_payload(created["id"])["accounts"][0]["credentials"]["access_token"] == "at-1"
+
+
+def test_auto_relogin_counters_and_probe_schedule(tmp_path):
+    store = SavedAccountStore(tmp_path / "saved")
+    created = store.upsert_credentials("user@example.com", "pw")
+    store.mark_login_success("user@example.com", "job-1", sample_metadata())
+
+    assert store.bump_auto_relogin(created["id"]) == 1
+    assert store.bump_auto_relogin(created["id"]) == 2
+    scheduled = store.set_next_probe_at(created["id"], 1798600123.0)
+    assert scheduled["auto_relogin_attempts"] == 2
+    assert scheduled["next_probe_at_ts"] == 1798600123.0
+
+    reset = store.mark_login_success("user@example.com", "job-2", sample_metadata())
+    assert reset["auto_relogin_attempts"] == 0
+    listing = json.dumps(store.list())
+    assert "pw" not in listing
 
 
 def test_update_probe_and_summary(tmp_path):

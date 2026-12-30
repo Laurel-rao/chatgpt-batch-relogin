@@ -39,3 +39,12 @@ findings.md
 # Persistent login results (contain access / refresh / id tokens)
 data/
 .tmp_sub2api_profiles/
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.git/
+
+# Local scratch / nested checkouts
+未命名/
+.DS_Store

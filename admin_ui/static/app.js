@@ -2,30 +2,208 @@
    app.js — Admin Dashboard Application Logic
    ============================================================================= */
 
-const API = '';  // Same origin; admin endpoints are at /admin/*
+const API = '/api';  // JSON APIs live under /api; UI stays at /admin
 
 // ── State ────────────────────────────────────────────────────────────────────
 
 let jobPollInterval = null;
 let proxyStatusInterval = null;
 let healthInterval = null;
+let sub2apiConfigInterval = null;
+let csrfToken = '';
+let currentUsername = '';
+let dashboardActive = false;
+let uiBound = false;
+
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 // ── Utility: API calls ────────────────────────────────────────────────────────
 
-async function api(method, path, body = undefined) {
-  const opts = {
+function parseApiDetail(payload) {
+  if (!payload) return '';
+  const detail = payload.detail ?? payload.message ?? payload.error ?? '';
+  if (Array.isArray(detail)) {
+    return detail.map(item => item.msg || item.message || JSON.stringify(item)).join('; ');
+  }
+  return typeof detail === 'string' ? detail : (detail ? JSON.stringify(detail) : '');
+}
+
+async function readErrorDetail(res) {
+  try {
+    return parseApiDetail(await res.json());
+  } catch {
+    return '';
+  }
+}
+
+function handleUnauthorized() {
+  csrfToken = '';
+  currentUsername = '';
+  showLoginScreen();
+}
+
+async function apiFetch(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const headers = { ...(options.headers || {}) };
+  if (options.body !== undefined && !headers['Content-Type'] && !headers['content-type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (MUTATING_METHODS.has(method) && csrfToken) {
+    headers['X-CSRF-Token'] = csrfToken;
+  }
+  const res = await fetch(API + path, {
+    ...options,
     method,
-    headers: { 'Content-Type': 'application/json' },
-  };
+    headers,
+    credentials: 'include',
+  });
+  if (res.status === 401 && !path.startsWith('/auth/login')) {
+    handleUnauthorized();
+  }
+  return res;
+}
+
+async function api(method, path, body = undefined) {
+  const opts = { method };
   if (body !== undefined) opts.body = JSON.stringify(body);
-  const res = await fetch(API + path, opts);
+  const res = await apiFetch(path, opts);
   if (!res.ok) {
-    let detail = '';
-    try { detail = (await res.json()).detail || ''; } catch {}
+    const detail = await readErrorDetail(res);
     throw new Error(`HTTP ${res.status}: ${detail || res.statusText}`);
   }
   const text = await res.text();
   return text ? JSON.parse(text) : {};
+}
+
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+function setLoginError(message) {
+  const el = document.getElementById('login-error');
+  if (!el) return;
+  if (message) {
+    el.hidden = false;
+    el.textContent = message;
+  } else {
+    el.hidden = true;
+    el.textContent = '';
+  }
+}
+
+function showLoginScreen(message) {
+  stopPolling();
+  dashboardActive = false;
+  const app = document.getElementById('app');
+  const login = document.getElementById('login-screen');
+  if (app) app.hidden = true;
+  if (login) login.hidden = false;
+  const usernameEl = document.getElementById('session-username');
+  if (usernameEl) usernameEl.textContent = '';
+  const passwordEl = document.getElementById('login-password');
+  if (passwordEl) passwordEl.value = '';
+  if (message) setLoginError(message);
+  closeModal();
+  // Do not leave previously entered credentials or secret inputs in the DOM
+  // once the admin session ends.
+  for (const id of ['quick-creds', 'acc-creds', 'sb-admin-token', 'sb-admin-password', 'cfg-secret-key']) {
+    const input = document.getElementById(id);
+    if (input) input.value = '';
+  }
+}
+
+function showDashboard(username) {
+  currentUsername = username || currentUsername || '';
+  const app = document.getElementById('app');
+  const login = document.getElementById('login-screen');
+  if (login) login.hidden = true;
+  if (app) app.hidden = false;
+  const usernameEl = document.getElementById('session-username');
+  if (usernameEl) usernameEl.textContent = currentUsername;
+  setLoginError('');
+  dashboardActive = true;
+}
+
+function applySession(data) {
+  csrfToken = data && data.csrf_token ? String(data.csrf_token) : '';
+  currentUsername = data && data.username ? String(data.username) : '';
+}
+
+async function checkSession() {
+  try {
+    const res = await apiFetch('/auth/session', { method: 'GET' });
+    if (!res.ok) {
+      showLoginScreen();
+      return false;
+    }
+    const data = await res.json();
+    if (!data || data.authenticated !== true) {
+      csrfToken = '';
+      currentUsername = '';
+      showLoginScreen();
+      return false;
+    }
+    applySession(data);
+    showDashboard(currentUsername);
+    startDashboard();
+    return true;
+  } catch {
+    showLoginScreen('Unable to check session. Please sign in.');
+    return false;
+  }
+}
+
+async function submitLogin(event) {
+  if (event) event.preventDefault();
+  const username = (document.getElementById('login-username')?.value || '').trim();
+  const password = document.getElementById('login-password')?.value || '';
+  if (!username || !password) {
+    setLoginError('Enter username and password.');
+    return;
+  }
+  setLoginError('');
+  setLoading('login-btn', true);
+  try {
+    const res = await apiFetch('/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      setLoginError(detail || 'Invalid username or password.');
+      return;
+    }
+    const data = await res.json().catch(() => ({}));
+    applySession({
+      csrf_token: data.csrf_token,
+      username: data.username || username,
+    });
+    if (!csrfToken) {
+      const sessionRes = await apiFetch('/auth/session', { method: 'GET' });
+      if (sessionRes.ok) {
+        const session = await sessionRes.json().catch(() => ({}));
+        if (session && session.authenticated === true) applySession(session);
+      }
+    }
+    showDashboard(currentUsername || username);
+    startDashboard();
+  } catch (e) {
+    setLoginError(e.message || 'Login failed.');
+  } finally {
+    setLoading('login-btn', false);
+  }
+}
+
+async function logout() {
+  try {
+    await api('POST', '/auth/logout', {});
+  } catch (e) {
+    // Do not pretend the user is logged out if the server could not clear the
+    // httpOnly cookie. A 401 has already returned the UI to the login screen.
+    toast(`Logout failed: ${e.message}`, 'error');
+    return;
+  }
+  csrfToken = '';
+  currentUsername = '';
+  showLoginScreen();
 }
 
 // ── Utility: UI helpers ───────────────────────────────────────────────────────
@@ -83,6 +261,10 @@ function statusBadge(status) {
 
 function closeModal() {
   document.getElementById('modal-backdrop').classList.remove('open');
+  const title = document.getElementById('modal-title');
+  if (title) title.textContent = 'Job Details';
+  const body = document.getElementById('modal-body');
+  if (body) body.replaceChildren();
 }
 
 function openModal(title, bodyHtml) {
@@ -291,12 +473,12 @@ function updateCredsPreview(textareaId, hintId, defaultHtml) {
   }
   const { valid, invalid } = parseCredentialLines(raw);
   const with2fa = valid.filter(v => v.totp).length;
-  if (invalid.length > 0) {
-    const badLines = invalid.map(i => `#${i.lineNum}`).join(', ');
-    hint.textContent = `Detected ${valid.length} valid, ${invalid.length} invalid (line ${badLines})`;
+  if (valid.length === 0) {
+    hint.textContent = 'No account lines detected. Notes and headers are ignored.';
     hint.style.color = 'var(--danger)';
   } else {
-    hint.textContent = `Detected ${valid.length} account${valid.length !== 1 ? 's' : ''} (${with2fa} with 2FA)`;
+    const skipped = invalid.length > 0 ? `, ignored ${invalid.length} non-account line${invalid.length === 1 ? '' : 's'}` : '';
+    hint.textContent = `Detected ${valid.length} account${valid.length !== 1 ? 's' : ''} (${with2fa} with 2FA)${skipped}`;
     hint.style.color = 'var(--success)';
   }
 }
@@ -308,15 +490,16 @@ async function submitQuickAdd() {
   const group = (document.getElementById('quick-group')?.value || '').trim();
   if (!creds) { toast('Enter credentials first', 'warning'); return; }
 
-  const { valid, invalid } = parseCredentialLines(creds);
-  if (invalid.length > 0) {
-    toast(`Invalid format on line ${invalid[0].lineNum}`, 'error');
+  const { valid } = parseCredentialLines(creds);
+  if (valid.length === 0) {
+    toast('No account lines detected', 'warning');
     return;
   }
+  const credentials = valid.map(item => [item.email, item.password, item.totp].filter(Boolean).join(item.sep)).join('\n');
 
   setLoading('quick-add-btn', true);
   try {
-    const payload = { credentials: creds };
+    const payload = { credentials };
     if (group) payload.sub2api_group = group;
     if (valid.length === 1) {
       const job = await api('POST', '/token', payload);
@@ -383,10 +566,9 @@ function downloadJsonFile(filename, data) {
 }
 
 async function fetchSavedAccountExport(savedId) {
-  const res = await fetch(API + `/admin/saved-accounts/${encodeURIComponent(savedId)}/export`);
+  const res = await apiFetch(`/admin/saved-accounts/${encodeURIComponent(savedId)}/export`);
   if (!res.ok) {
-    let detail = '';
-    try { detail = (await res.json()).detail || ''; } catch {}
+    const detail = await readErrorDetail(res);
     throw new Error(`HTTP ${res.status}: ${detail || res.statusText}`);
   }
   return res.json();
@@ -596,15 +778,16 @@ async function submitAddAccount() {
 
   if (!creds) { toast('Enter at least one account', 'warning'); return; }
 
-  const { valid, invalid } = parseCredentialLines(creds);
-  if (invalid.length > 0) {
-    toast(`Invalid format on line ${invalid[0].lineNum} (expected email----password----2fa or email|password|2fa)`, 'error');
+  const { valid } = parseCredentialLines(creds);
+  if (valid.length === 0) {
+    toast('No account lines detected', 'warning');
     return;
   }
+  const credentials = valid.map(item => [item.email, item.password, item.totp].filter(Boolean).join(item.sep)).join('\n');
 
   setLoading('acc-add-btn', true);
   try {
-    const payload = { credentials: creds };
+    const payload = { credentials };
     if (group) payload.sub2api_group = group;
     if (valid.length === 1) {
       const job = await api('POST', '/token', payload);
@@ -765,7 +948,11 @@ async function saveAndRestart() {
 
 async function loadRawYaml() {
   try {
-    const res = await fetch('/admin/config');
+    const res = await apiFetch('/admin/config');
+    if (!res.ok) {
+      const detail = await readErrorDetail(res);
+      throw new Error(`HTTP ${res.status}: ${detail || res.statusText}`);
+    }
     const cfg = await res.json();
     // Convert JSON back to pseudo-YAML display via a simple fetch of raw endpoint
     // We'll request the raw text by sending an 'Accept: text/plain' hint
@@ -919,6 +1106,7 @@ function escJs(s) {
 }
 
 function refreshAll() {
+  if (!dashboardActive) return;
   loadHealth();
   loadProxyStatus();
   loadConfigSummary();
@@ -926,13 +1114,15 @@ function refreshAll() {
   loadSub2APIGroups();
   loadSavedAccounts();
   const btn = document.getElementById('refresh-btn');
+  if (!btn) return;
   btn.disabled = true;
   setTimeout(() => btn.disabled = false, 1000);
 }
 
 function startJobPolling() {
-  if (jobPollInterval) return;
+  if (!dashboardActive || jobPollInterval) return;
   jobPollInterval = setInterval(() => {
+    if (!dashboardActive) return;
     if (document.getElementById('tab-jobs').classList.contains('active')) {
       loadJobs();
     }
@@ -940,36 +1130,73 @@ function startJobPolling() {
   }, 4000);
 }
 
-// ── Init ──────────────────────────────────────────────────────────────────────
+function startPolling() {
+  if (!dashboardActive) return;
+  if (!healthInterval) healthInterval = setInterval(() => { if (dashboardActive) loadHealth(); }, 10000);
+  if (!proxyStatusInterval) proxyStatusInterval = setInterval(() => { if (dashboardActive) loadProxyStatus(); }, 15000);
+  if (!sub2apiConfigInterval) sub2apiConfigInterval = setInterval(() => { if (dashboardActive) loadSub2APIConfig(); }, 30000);
+  startJobPolling();
+}
 
-document.addEventListener('DOMContentLoaded', () => {
-  // Initial data load
+function stopPolling() {
+  if (jobPollInterval) {
+    clearInterval(jobPollInterval);
+    jobPollInterval = null;
+  }
+  if (proxyStatusInterval) {
+    clearInterval(proxyStatusInterval);
+    proxyStatusInterval = null;
+  }
+  if (healthInterval) {
+    clearInterval(healthInterval);
+    healthInterval = null;
+  }
+  if (sub2apiConfigInterval) {
+    clearInterval(sub2apiConfigInterval);
+    sub2apiConfigInterval = null;
+  }
+}
+
+function startDashboard() {
+  if (!dashboardActive) return;
   loadHealth();
   loadProxyStatus();
   loadConfigSummary();
   loadSub2APIConfig();
   loadSub2APIGroups();
   loadSavedAccounts();
+  startPolling();
+}
 
-  // Periodic refresh
-  healthInterval = setInterval(loadHealth, 10000);
-  proxyStatusInterval = setInterval(loadProxyStatus, 15000);
-  setInterval(loadSub2APIConfig, 30000);
+function bindUiOnce() {
+  if (uiBound) return;
+  uiBound = true;
 
-  // Start job polling
-  startJobPolling();
+  const loginForm = document.getElementById('login-form');
+  if (loginForm) loginForm.addEventListener('submit', submitLogin);
 
-  // Live credential preview & Cmd/Ctrl+Enter submit
   const quickEl = document.getElementById('quick-creds');
-  quickEl.addEventListener('input', () => {
-    updateCredsPreview('quick-creds', 'quick-creds-hint', 'Auto-detects <code>----</code> or <code>|</code> per line (Cmd/Ctrl+Enter to submit)');
-  });
-  quickEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitQuickAdd();
-  });
+  if (quickEl) {
+    quickEl.addEventListener('input', () => {
+      updateCredsPreview('quick-creds', 'quick-creds-hint', 'Auto-detects <code>----</code> or <code>|</code> per line (Cmd/Ctrl+Enter to submit)');
+    });
+    quickEl.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitQuickAdd();
+    });
+  }
 
   const accEl = document.getElementById('acc-creds');
-  accEl.addEventListener('input', () => {
-    updateCredsPreview('acc-creds', 'acc-creds-preview', 'One account per line. Auto-detects <code>email----password----2fa</code> and <code>email|password|2fa</code> (2FA optional).');
-  });
+  if (accEl) {
+    accEl.addEventListener('input', () => {
+      updateCredsPreview('acc-creds', 'acc-creds-preview', 'One account per line. Auto-detects <code>email----password----2fa</code> and <code>email|password|2fa</code> (2FA optional).');
+    });
+  }
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+
+document.addEventListener('DOMContentLoaded', () => {
+  bindUiOnce();
+  showLoginScreen();
+  checkSession();
 });

@@ -24,28 +24,19 @@ import asyncio
 import os
 import sys
 
+from credential_parse import parse_credential_line
 from oauth_core import get_chatgpt_token_oauth
 
 
 def _parse_credentials(raw: str) -> tuple[str, str, str]:
-    line = raw.strip()
-    if "----" in line:
-        parts = line.split("----", 2)
-    elif "|" in line:
-        parts = line.split("|", 2)
-    else:
-        parts = []
-
-    if len(parts) < 2 or not parts[0].strip() or not parts[1]:
+    email, password, totp_secret = parse_credential_line(raw)
+    if not email or not password:
         print(
-            "Error: Credentials must be in 'email----password----2fa_secret' "
-            "or 'email|password|2fa_secret' format"
+            "Error: Credentials must include an email and password. "
+            "Accepted forms: email----password----2fa, email|password|2fa, "
+            "or 账号email 密码password 密钥2fa"
         )
         sys.exit(1)
-
-    email = parts[0].strip()
-    password = parts[1].strip()
-    totp_secret = parts[2].strip() if len(parts) > 2 else ""
     return email, password, totp_secret
 
 
@@ -91,6 +82,8 @@ def main():
                 profile_dir=os.environ.get("SUB2API_PROFILE_DIR"),
                 headless=os.environ.get("SUB2API_HEADLESS", "false").lower()
                 in ("1", "true", "yes", "on"),
+                account_concurrency=int(os.environ.get("SUB2API_ACCOUNT_CONCURRENCY", "10")),
+                account_priority=int(os.environ.get("SUB2API_ACCOUNT_PRIORITY", "1")),
             ),
         )
         print("\n" + "=" * 50)

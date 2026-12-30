@@ -39,12 +39,53 @@ import shutil
 import tempfile
 import time
 from pathlib import Path
-from typing import Optional, Any
-from urllib.parse import parse_qs, urlparse
+from contextvars import ContextVar
+from typing import Callable, Optional, Any
+from urllib.parse import parse_qs, urlparse, urlunparse
+
+from login_log import sanitize_log_message
+
+# Matches the sub2api admin form the operator uses for OpenAI OAuth accounts.
+DEFAULT_ACCOUNT_CONCURRENCY = 10
+DEFAULT_ACCOUNT_PRIORITY = 1
+DEFAULT_ACCOUNT_RATE_MULTIPLIER = 1
+DEFAULT_ACCOUNT_LOAD_FACTOR = 10
 
 import pyotp
 import requests
 from patchright.async_api import async_playwright, Page
+
+LoginLogFn = Callable[..., None]
+_login_log_cb: ContextVar[Optional[LoginLogFn]] = ContextVar(
+    "login_log_cb", default=None
+)
+
+
+def emit_login_log(
+    step: str,
+    message: str,
+    level: str = "info",
+    *,
+    console: Optional[str] = None,
+    extra: Optional[dict] = None,
+) -> None:
+    """Print the existing console line and forward a sanitized copy to the UI log."""
+    print(console if console is not None else f"[*] {message}")
+    callback = _login_log_cb.get()
+    if callback is None:
+        return
+    try:
+        if extra:
+            callback(step, sanitize_log_message(message), level, extra)
+        else:
+            callback(step, sanitize_log_message(message), level)
+    except TypeError:
+        try:
+            callback(step, sanitize_log_message(message), level)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 # ============================================================
@@ -62,7 +103,7 @@ class Sub2APIClient:
         self.base = base.rstrip("/")
         self.session = requests.Session()
         self.session.headers.update({
-            "User-Agent": "ChatGPT2Token/2.0",
+            "User-Agent": "sub2api-oauth/2.0",
             "Accept": "application/json",
         })
         self.set_token(token)
@@ -250,14 +291,47 @@ class Sub2APIClient:
             )
         return data
 
+    def list_account_models(self, account_id: int) -> list:
+        """Return the model catalog from ``GET /api/v1/admin/accounts/{id}/models``."""
+        data = self._request(
+            "GET",
+            f"/api/v1/admin/accounts/{int(account_id)}/models",
+            timeout=60,
+        )
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict):
+            models = data.get("models") or data.get("data") or []
+            return models if isinstance(models, list) else []
+        return []
+
+    def update_account(self, account_id: int, payload: dict) -> dict:
+        """Update an account. Credential updates are merged by sub2api."""
+        data = self._request(
+            "PUT",
+            f"/api/v1/admin/accounts/{int(account_id)}",
+            payload,
+            timeout=30,
+        )
+        if not isinstance(data, dict):
+            raise Sub2APIError(f"unexpected account update response: {data!r}")
+        return data
+
     def create_account(
         self,
         token_info: dict,
         group_id: Optional[int] = None,
         email: Optional[str] = None,
         name: Optional[str] = None,
+        concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
+        priority: int = DEFAULT_ACCOUNT_PRIORITY,
     ) -> dict:
-        """Create the OpenAI OAuth account in sub2api and bind it to a group."""
+        """Create the OpenAI OAuth account in sub2api and bind it to a group.
+
+        ``concurrency`` and ``priority`` come from the Config tab. After
+        creation the account model catalog is read and written back as an
+        identity ``model_mapping``.
+        """
         if not token_info.get("access_token") and not token_info.get("accessToken"):
             raise Sub2APIError("cannot create an account without an access_token")
 
@@ -267,11 +341,17 @@ class Sub2APIClient:
             or email
             or "OpenAI OAuth Account"
         ).strip()
+        credentials = build_account_credentials(token_info)
         payload: dict[str, Any] = {
             "name": account_name,
             "platform": "openai",
             "type": "oauth",
-            "credentials": build_account_credentials(token_info),
+            "credentials": credentials,
+            "concurrency": int(concurrency),
+            "priority": int(priority),
+            "rate_multiplier": DEFAULT_ACCOUNT_RATE_MULTIPLIER,
+            "load_factor": DEFAULT_ACCOUNT_LOAD_FACTOR,
+            "auto_pause_on_expired": True,
         }
         if group_id is not None:
             payload["group_ids"] = [int(group_id)]
@@ -279,7 +359,28 @@ class Sub2APIClient:
         data = self._request("POST", "/api/v1/admin/accounts", payload, timeout=30)
         if not isinstance(data, dict):
             raise Sub2APIError(f"unexpected account creation response: {data!r}")
-        return data
+
+        account_id = data.get("id")
+        if account_id is None:
+            return data
+        try:
+            mapping = identity_model_mapping(self.list_account_models(int(account_id)))
+        except Sub2APIError:
+            return data
+        if not mapping:
+            return data
+        updated = self.update_account(
+            int(account_id),
+            {
+                "credentials": {"model_mapping": mapping},
+                "concurrency": int(concurrency),
+                "priority": int(priority),
+                "rate_multiplier": DEFAULT_ACCOUNT_RATE_MULTIPLIER,
+                "load_factor": DEFAULT_ACCOUNT_LOAD_FACTOR,
+            },
+        )
+        updated["credentials"] = {**credentials, "model_mapping": mapping}
+        return updated
 
 
 def build_account_credentials(token_info: dict) -> dict[str, Any]:
@@ -316,7 +417,32 @@ def build_account_credentials(token_info: dict) -> dict[str, Any]:
             value = value.strip()
         if value:
             creds[key] = value
+
+    mapping = token_info.get("model_mapping")
+    if isinstance(mapping, dict) and mapping:
+        creds["model_mapping"] = {
+            str(source): str(target)
+            for source, target in mapping.items()
+            if str(source).strip() and str(target).strip()
+        }
     return creds
+
+
+def identity_model_mapping(models: Any) -> dict[str, str]:
+    """Turn a ``/models`` catalog into ``{model_id: model_id}``."""
+    mapping: dict[str, str] = {}
+    if not isinstance(models, list):
+        return mapping
+    for item in models:
+        if isinstance(item, str):
+            model_id = item.strip()
+        elif isinstance(item, dict):
+            model_id = str(item.get("id") or "").strip()
+        else:
+            continue
+        if model_id and "*" not in model_id:
+            mapping[model_id] = model_id
+    return mapping
 
 
 # ============================================================
@@ -339,6 +465,152 @@ TOTP_SELECTORS = (
     'input[autocomplete="one-time-code"]',
     'input[inputmode="numeric"]',
 )
+
+CLOUDFLARE_MARKERS = (
+    "just a moment",
+    "checking your browser",
+    "performing security verification",
+    "verify you are not a bot",
+    "verifying you are human",
+    "needs to review the security of your connection",
+)
+
+
+def cloudflare_challenge_text(title: str = "", body: str = "") -> bool:
+    blob = f"{title}\n{body}".lower()
+    return any(marker in blob for marker in CLOUDFLARE_MARKERS)
+
+
+EMAIL_VERIFICATION_MARKERS = (
+    "check your inbox",
+    "verification code we just sent",
+    "enter the verification code we just sent",
+    "resend email",
+)
+
+ACCOUNT_BLOCKED_MARKERS = (
+    "you do not have an account because it has been deleted or deactivated",
+    "account has been deleted or deactivated",
+    "your account has been deactivated",
+    "your openai account has been deactivated",
+    "this account has been deactivated",
+    "account has been disabled",
+    "account has been banned",
+    "account is deactivated",
+    "account was deactivated",
+)
+
+_AUTH_ERROR_SKIP_LINES = {
+    "try again",
+    "diagnostics",
+    "copy diagnostics",
+    "authentication error",
+}
+
+
+def login_block_reason(title: str = "", body: str = "", url: str = "") -> Optional[str]:
+    """Return a terminal login-page error, or None if the flow can continue."""
+    blob = f"{title}\n{body}\n{url}".lower()
+    if any(marker in blob for marker in ACCOUNT_BLOCKED_MARKERS):
+        return "OpenAI account has been deleted or deactivated"
+    if "email-verification" in blob or any(
+        marker in blob for marker in EMAIL_VERIFICATION_MARKERS
+    ):
+        return "OpenAI requires an email verification code"
+    if "authentication error" in (title or "").lower():
+        excerpt = _auth_error_excerpt(body)
+        if excerpt:
+            return f"OpenAI authentication error: {excerpt}"
+        return "OpenAI authentication error"
+    return None
+
+
+def _auth_error_excerpt(body: str) -> str:
+    lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
+    useful = [
+        line
+        for line in lines
+        if line.lower() not in _AUTH_ERROR_SKIP_LINES
+        and not line.lower().startswith("chatgpt terms")
+    ]
+    return " ".join(useful[:2])[:240]
+
+
+_PAGE_INFO_SKIP_LINES = _AUTH_ERROR_SKIP_LINES | {
+    "continue",
+    "log in",
+    "login",
+    "sign in",
+    "verify",
+    "next",
+    "back",
+    "or",
+}
+
+
+def sanitize_page_url(url: str) -> str:
+    """Keep the OpenAI page location without query secrets."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme and parsed.netloc:
+        return urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", "", ""))
+    return sanitize_log_message(raw)[:500]
+
+
+def summarize_openai_page(title: str = "", body: str = "", url: str = "") -> dict:
+    """Extract the main visible OpenAI login/MFA copy for failure logs."""
+    lines = [line.strip() for line in (body or "").splitlines() if line.strip()]
+    useful: list[str] = []
+    for line in lines:
+        lowered = line.lower()
+        if lowered in _PAGE_INFO_SKIP_LINES:
+            continue
+        if lowered.startswith("chatgpt terms") or lowered.startswith("privacy"):
+            continue
+        useful.append(line[:180])
+        if len(useful) >= 8:
+            break
+    return {
+        "page_url": sanitize_page_url(url),
+        "page_title": sanitize_log_message(title)[:200],
+        "page_text": sanitize_log_message(" | ".join(useful))[:800],
+    }
+
+
+def chrome_user_agent_without_headless(user_agent: str) -> str:
+    """Drop the HeadlessChrome token so headless Chrome matches headed Chrome."""
+    return (user_agent or "").replace("HeadlessChrome/", "Chrome/").replace(
+        "HeadlessChrome", "Chrome"
+    )
+
+
+_HEADLESS_USER_AGENT: Optional[str] = None
+
+
+async def resolve_headless_user_agent(playwright) -> str:
+    """Read this Chrome's headless UA once and rewrite it to the headed form."""
+    global _HEADLESS_USER_AGENT
+    if _HEADLESS_USER_AGENT:
+        return _HEADLESS_USER_AGENT
+    probe_dir = tempfile.mkdtemp(prefix="c2t-ua-")
+    try:
+        context = await playwright.chromium.launch_persistent_context(
+            user_data_dir=probe_dir,
+            channel="chrome",
+            headless=True,
+            no_viewport=True,
+        )
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            native = await page.evaluate("navigator.userAgent")
+        finally:
+            await context.close()
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+    _HEADLESS_USER_AGENT = chrome_user_agent_without_headless(str(native or ""))
+    return _HEADLESS_USER_AGENT
 
 
 async def human_pause(min_s: float = 0.4, max_s: float = 1.4) -> None:
@@ -423,6 +695,11 @@ async def _click_first_visible(
 async def _submit_email(page: Page, email: str, timeout_s: float = 30) -> None:
     loc = await _wait_for_any_visible(page, EMAIL_SELECTORS, timeout_s)
     if loc is None:
+        if await _cloudflare_challenge_present(page):
+            raise RuntimeError(
+                "Cloudflare verification blocked the login page "
+                f"(url={page.url})"
+            )
         raise RuntimeError(
             f"No email input found on the login page (url={page.url})"
         )
@@ -470,46 +747,186 @@ async def _submit_totp(page: Page, locator, code: str) -> None:
     )
 
 
-async def _select_business_workspace(page: Page) -> bool:
-    """Click a Business/Team workspace entry if the selection page is visible.
+_WORKSPACE_BUSINESS_KEYWORDS = ("business", "team", "enterprise", "企业", "团队")
+_WORKSPACE_PERSONAL_KEYWORDS = ("personal", "个人")
+_WORKSPACE_SKIP_LABELS = {"continue", "cancel", "select a workspace", "继续", "取消"}
 
-    Returns True when an entry was clicked.
-    """
-    keywords = ("business", "team", "enterprise", "企业", "团队")
+
+def is_workspace_picker(title: str = "", body: str = "", url: str = "") -> bool:
+    """True on the Codex consent page that asks which workspace to use."""
+    blob = f"{title}\n{body}\n{url}".lower()
+    if "select a workspace" in blob:
+        return True
+    return "/sign-in-with-chatgpt/" in blob and "/consent" in blob
+
+
+def choose_workspace_label(labels: list[str], prefer_business: bool = True) -> str:
+    """Pick the workspace option that should be confirmed."""
+    cleaned: list[str] = []
+    for label in labels:
+        text = " ".join(str(label or "").split())
+        if not text or len(text) > 80:
+            continue
+        if text.lower() in _WORKSPACE_SKIP_LABELS:
+            continue
+        cleaned.append(text)
+
+    def matches(label: str, keywords: tuple[str, ...]) -> bool:
+        lowered = label.lower()
+        return any(keyword in lowered for keyword in keywords)
+
+    if prefer_business:
+        for label in cleaned:
+            if matches(label, _WORKSPACE_BUSINESS_KEYWORDS):
+                return label
+    for label in cleaned:
+        if matches(label, _WORKSPACE_PERSONAL_KEYWORDS):
+            return label
+    if cleaned and not prefer_business:
+        return cleaned[0]
+    return ""
+
+
+async def _select_business_workspace(page: Page, prefer_business: bool = True) -> bool:
+    """Confirm the workspace picker. Returns True after Continue is clicked."""
+    title, body = await _page_challenge_text(page)
+    url = ""
     try:
-        candidates = page.locator('button, [role="button"], a[href*="workspace"]')
-        count = await candidates.count()
+        url = page.url
     except Exception:
+        url = ""
+    if not is_workspace_picker(title, body, url):
         return False
 
+    labels: list[str] = []
+    candidates = page.locator(
+        '[role="radio"], input[type="radio"], label, [role="option"], button, a'
+    )
+    try:
+        count = await candidates.count()
+    except Exception:
+        count = 0
+    visible = []
     for i in range(count):
         item = candidates.nth(i)
         try:
             if not await item.is_visible():
                 continue
-            text = (await item.inner_text()).strip().lower()
-            if not text or len(text) > 80:
+            text = " ".join((await item.inner_text()).split())
+            if not text or text.lower() in _WORKSPACE_SKIP_LABELS or len(text) > 80:
                 continue
-            if any(k in text for k in keywords):
-                await human_move_and_click(page, item)
-                print("[*] Selected Business/Team workspace")
-                return True
+            labels.append(text)
+            visible.append((text, item))
         except Exception:
             continue
-    return False
+
+    choice = choose_workspace_label(labels, prefer_business)
+    if choice:
+        for text, item in visible:
+            if text != choice:
+                continue
+            try:
+                checked = await item.get_attribute("aria-checked")
+                if checked == "true":
+                    break
+                await human_move_and_click(page, item)
+            except Exception:
+                continue
+            break
+
+    clicked = await _click_first_visible(
+        page,
+        [
+            'button:has-text("Continue")',
+            'button:has-text("继续")',
+            'button[type="submit"]',
+        ],
+        timeout_s=3.0,
+    )
+    if not clicked:
+        return False
+    emit_login_log(
+        "workspace",
+        f"Confirmed workspace: {choice or 'current selection'}",
+    )
+    return True
+
+
+async def _page_challenge_text(page: Page) -> tuple[str, str]:
+    title = ""
+    body = ""
+    try:
+        title = await page.title()
+    except Exception:
+        pass
+    try:
+        body = await page.locator("body").inner_text(timeout=800)
+    except Exception:
+        pass
+    return title, body
+
+
+async def _cloudflare_challenge_present(page: Page) -> bool:
+    title, body = await _page_challenge_text(page)
+    return cloudflare_challenge_text(title, body)
+
+
+async def _capture_login_failure(page: Page) -> None:
+    """Screenshot the current OpenAI page and record its visible copy."""
+    try:
+        title, body = await _page_challenge_text(page)
+        url = ""
+        try:
+            url = page.url
+        except Exception:
+            url = ""
+        info = summarize_openai_page(title, body, url)
+        png = None
+        try:
+            png = await page.screenshot(type="png", full_page=False)
+        except Exception:
+            png = None
+        summary = info["page_title"] or info["page_url"] or "OpenAI page"
+        if info["page_text"]:
+            summary = f"{summary}: {info['page_text']}"
+        extra = dict(info)
+        if png:
+            extra["screenshot_png"] = png
+        emit_login_log("page", summary, "error", extra=extra)
+    except Exception:
+        pass
+
+
+async def _raise_if_login_blocked(page: Page) -> None:
+    title, body = await _page_challenge_text(page)
+    url = ""
+    try:
+        url = page.url
+    except Exception:
+        url = ""
+    reason = login_block_reason(title, body, url)
+    if not reason:
+        return
+    emit_login_log("result", reason, "error")
+    raise RuntimeError(f"{reason} (url={page.url})")
 
 
 async def _wait_cloudflare_if_any(page: Page, max_wait: int = 20) -> None:
     for _ in range(max_wait):
-        body = ""
-        try:
-            body = (await page.locator("body").inner_text(timeout=800)).lower()
-        except Exception:
-            pass
-        if any(k in body for k in ("just a moment", "checking your browser")):
-            await asyncio.sleep(1.5)
-        else:
+        if not await _cloudflare_challenge_present(page):
             return
+        await asyncio.sleep(1.5)
+
+
+async def _ensure_login_page_ready(page: Page, *, headless: bool) -> None:
+    del headless
+    await _wait_cloudflare_if_any(page, max_wait=20)
+    if not await _cloudflare_challenge_present(page):
+        return
+    raise RuntimeError(
+        "Cloudflare verification did not complete on the login page "
+        f"(url={page.url})"
+    )
 
 
 # ============================================================
@@ -612,9 +1029,11 @@ async def _wait_for_password_or_callback(
         callback = _get_callback_url(page.context, redirect_uri, watcher)
         if callback:
             return callback
+        await _raise_if_login_blocked(page)
         if await _first_visible(page, PASSWORD_SELECTORS) is not None:
             return None
         await asyncio.sleep(0.3)
+    await _raise_if_login_blocked(page)
     raise RuntimeError(
         f"Password field did not appear after submitting the email (url={page.url})"
     )
@@ -638,24 +1057,53 @@ async def _complete_login_and_wait_callback(
         callback = _get_callback_url(page.context, redirect_uri, watcher)
         if callback:
             return callback
+        await _raise_if_login_blocked(page)
 
         totp_loc = await _first_visible(page, TOTP_SELECTORS)
         if totp_loc is not None:
+            # The same code input is used by authenticator 2FA and email codes.
+            # Wait until the page copy is readable, then fail on inbox verification.
+            challenge_deadline = asyncio.get_running_loop().time() + 4
+            while asyncio.get_running_loop().time() < challenge_deadline:
+                await _raise_if_login_blocked(page)
+                title, body = await _page_challenge_text(page)
+                blob = f"{title}\n{body}".lower()
+                if "authenticator" in blob or "mfa-challenge" in (page.url or ""):
+                    break
+                if (body or "").strip():
+                    break
+                await asyncio.sleep(0.3)
+            await _raise_if_login_blocked(page)
+            totp_loc = await _first_visible(page, TOTP_SELECTORS)
+            if totp_loc is None:
+                continue
             if totp_submitted >= 2:
+                title, body = await _page_challenge_text(page)
+                info = summarize_openai_page(title, body, page.url)
+                detail = info["page_text"] or info["page_title"]
+                suffix = f". Page: {detail}" if detail else ""
                 raise RuntimeError(
-                    "TOTP verification failed — still on the verification page "
-                    "after two attempts"
+                    "2FA verification failed — still on the verification page "
+                    f"after two attempts{suffix}"
                 )
             if not totp_secret and not totp_override:
                 raise RuntimeError(
                     "Two-factor authentication is required for this account but "
-                    "no TOTP secret was provided"
+                    "no 2FA secret was provided"
                 )
             if totp_override and totp_submitted == 0:
                 code = totp_override
             else:
                 code = pyotp.TOTP(totp_secret).now()
-            print(f"[*] Submitting TOTP: {code[:2]}****")
+            title, body = await _page_challenge_text(page)
+            emit_login_log(
+                "totp",
+                "Submitting 2FA code",
+                console=(
+                    f"[*] Submitting 2FA code: {code[:2]}**** "
+                    f"page={title!r} url={sanitize_page_url(page.url)}"
+                ),
+            )
             await _submit_totp(page, totp_loc, code)
             totp_submitted += 1
 
@@ -666,23 +1114,29 @@ async def _complete_login_and_wait_callback(
                 cb = _get_callback_url(page.context, redirect_uri, watcher)
                 if cb:
                     return cb
+                await _raise_if_login_blocked(page)
                 if await _first_visible(page, TOTP_SELECTORS) is None:
                     break
                 await asyncio.sleep(0.4)
             await human_pause(1.2, 2.2)
             await _wait_cloudflare_if_any(page)
+            await _raise_if_login_blocked(page)
             continue
 
-        if select_business and not workspace_selected:
-            if await _select_business_workspace(page):
+        if not workspace_selected:
+            if await _select_business_workspace(page, prefer_business=select_business):
                 workspace_selected = True
                 await human_pause(0.8, 1.5)
                 continue
 
         await asyncio.sleep(0.6)
 
+    await _raise_if_login_blocked(page)
+    title, body = await _page_challenge_text(page)
+    excerpt = _auth_error_excerpt(body) or (title or "").strip()
+    detail = f" Page: {excerpt}" if excerpt else ""
     raise RuntimeError(
-        f"Timed out waiting for the OAuth callback. Current URL: {page.url}\n"
+        f"Timed out waiting for the OAuth callback. Current URL: {page.url}.{detail}\n"
         "If the browser reached localhost with a different path, adjust "
         "SUB2API_REDIRECT_URI."
     )
@@ -703,6 +1157,9 @@ async def run_sub2api_oauth(
     redirect_uri: str = "http://localhost:1455/auth/callback",
     profile_dir: Optional[str] = None,
     headless: bool = False,
+    log: Optional[LoginLogFn] = None,
+    account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
+    account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
 ) -> tuple[str, dict]:
     """
     Run the full sub2api OAuth flow and return (access_token, metadata).
@@ -710,13 +1167,55 @@ async def run_sub2api_oauth(
     ``profile_dir`` is a base directory; every run gets its own fresh temporary
     browser profile inside it so concurrent jobs never share cookies or the
     Chrome profile lock.
+
+    Headless Chrome advertises ``HeadlessChrome`` in the user agent, which
+    Cloudflare treats as a bot. Headless launches reuse the same Chrome UA
+    string with that token removed.
     """
+    token = _login_log_cb.set(log)
+    try:
+        return await _run_sub2api_oauth_logged(
+            client=client,
+            group_id=group_id,
+            email=email,
+            password=password,
+            totp_secret=totp_secret,
+            totp_override=totp_override,
+            select_business=select_business,
+            redirect_uri=redirect_uri,
+            profile_dir=profile_dir,
+            headless=headless,
+            account_concurrency=account_concurrency,
+            account_priority=account_priority,
+        )
+    finally:
+        _login_log_cb.reset(token)
+
+
+async def _run_sub2api_oauth_logged(
+    client: Sub2APIClient,
+    group_id: int,
+    email: str,
+    password: str,
+    totp_secret: Optional[str] = None,
+    totp_override: Optional[str] = None,
+    select_business: bool = True,
+    redirect_uri: str = "http://localhost:1455/auth/callback",
+    profile_dir: Optional[str] = None,
+    headless: bool = False,
+    account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
+    account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
+) -> tuple[str, dict]:
     # Step 1: generate authorization URL (auth_url + session_id)
-    print("[*] Requesting OpenAI OAuth URL from sub2api...")
+    emit_login_log("auth_url", "Requesting OpenAI OAuth URL from sub2api")
     gen = await asyncio.to_thread(client.generate_auth_url, redirect_uri)
     auth_url = gen["auth_url"]
     session_id = gen["session_id"]
-    print(f"[*] auth_url: {auth_url[:80]}...")
+    emit_login_log(
+        "auth_url",
+        "Authorization URL received",
+        console=f"[*] auth_url: {auth_url[:80]}...",
+    )
 
     auth_qs = parse_qs(urlparse(auth_url).query)
     expected_state = (auth_qs.get("state") or [None])[0]
@@ -737,29 +1236,32 @@ async def run_sub2api_oauth(
 
     try:
         async with async_playwright() as p:
-            context = await p.chromium.launch_persistent_context(
-                user_data_dir=user_data_dir,
-                channel="chrome",
-                headless=headless,
-                no_viewport=True,
-                locale="en-US",
-                timezone_id="America/New_York",
-                args=browser_args,
-            )
+            launch_kwargs = {
+                "user_data_dir": user_data_dir,
+                "channel": "chrome",
+                "headless": headless,
+                "no_viewport": True,
+                "locale": "en-US",
+                "timezone_id": "America/New_York",
+                "args": browser_args,
+            }
+            if headless:
+                launch_kwargs["user_agent"] = await resolve_headless_user_agent(p)
+            context = await p.chromium.launch_persistent_context(**launch_kwargs)
             page = context.pages[0] if context.pages else await context.new_page()
 
             try:
                 watcher = await _attach_callback_interception(context, redirect_uri)
 
-                print("[*] Opening authorization URL in browser...")
+                emit_login_log("browser", "Opening authorization URL in browser")
                 await page.goto(auth_url, wait_until="domcontentloaded", timeout=60000)
-                await _wait_cloudflare_if_any(page)
                 await human_pause(1.0, 2.0)
+                await _ensure_login_page_ready(page, headless=headless)
 
                 callback_url = _get_callback_url(context, redirect_uri, watcher)
                 if not callback_url:
                     # Email step
-                    print("[*] Submitting email...")
+                    emit_login_log("email", "Submitting email")
                     await _submit_email(page, email)
                     await human_pause(0.8, 1.6)
 
@@ -768,7 +1270,7 @@ async def run_sub2api_oauth(
                     )
                     if not callback_url:
                         # Password step
-                        print("[*] Submitting password...")
+                        emit_login_log("password", "Submitting password")
                         await _submit_password(page, password)
                         await human_pause(1.0, 2.0)
 
@@ -782,7 +1284,11 @@ async def run_sub2api_oauth(
                             watcher=watcher,
                         )
 
-                print(f"[*] Callback captured: {callback_url[:120]}...")
+                emit_login_log(
+                    "callback",
+                    "OAuth callback captured",
+                    console=f"[*] Callback captured: {callback_url[:120]}...",
+                )
 
                 params = parse_callback(callback_url)
                 if params["error"]:
@@ -796,7 +1302,7 @@ async def run_sub2api_oauth(
                     )
 
                 # Step 3: exchange code for token info
-                print("[*] Submitting code/state to sub2api...")
+                emit_login_log("exchange", "Submitting code/state to sub2api")
                 token_info = await asyncio.to_thread(
                     client.exchange_code,
                     session_id,
@@ -806,22 +1312,33 @@ async def run_sub2api_oauth(
                 )
 
                 # Step 4: create the account in sub2api bound to the group
-                print("[*] Creating OpenAI OAuth account in sub2api...")
+                emit_login_log("create_account", "Creating OpenAI OAuth account in sub2api")
                 account = await asyncio.to_thread(
                     client.create_account,
                     token_info,
                     group_id,
                     email,
+                    None,
+                    account_concurrency,
+                    account_priority,
                 )
-                print(
-                    f"[*] sub2api account created: id={account.get('id')} "
-                    f"name={account.get('name')!r}"
+                emit_login_log(
+                    "create_account",
+                    f"sub2api account created: id={account.get('id')}",
+                    console=(
+                        f"[*] sub2api account created: id={account.get('id')} "
+                        f"name={account.get('name')!r}"
+                    ),
                 )
 
                 access_token = (
                     token_info.get("access_token") or token_info.get("accessToken")
                 )
                 metadata = dict(token_info)
+                returned_credentials = account.get("credentials")
+                model_mapping = None
+                if isinstance(returned_credentials, dict):
+                    model_mapping = returned_credentials.get("model_mapping")
                 metadata.update({
                     "email": token_info.get("email") or email,
                     "sub2api_account_id": account.get("id"),
@@ -829,14 +1346,20 @@ async def run_sub2api_oauth(
                     "sub2api_group_id": group_id,
                     "sub2api_account_concurrency": account.get("concurrency"),
                     "sub2api_account_priority": account.get("priority"),
+                    "sub2api_account_rate_multiplier": account.get("rate_multiplier"),
+                    "sub2api_account_load_factor": account.get("load_factor"),
                     "sub2api_account_expires_at": account.get("expires_at"),
                     "sub2api_account_auto_pause_on_expired": account.get(
                         "auto_pause_on_expired"
                     ),
                     "sub2api_account_extra": account.get("extra"),
+                    "model_mapping": model_mapping if isinstance(model_mapping, dict) else None,
                 })
                 return access_token, metadata
 
+            except Exception:
+                await _capture_login_failure(page)
+                raise
             finally:
                 await context.close()
     finally:
@@ -857,6 +1380,9 @@ async def get_chatgpt_token_oauth(
     select_business: bool = True,
     profile_dir: Optional[str] = None,
     headless: bool = False,
+    log: Optional[LoginLogFn] = None,
+    account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
+    account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
 ) -> tuple[str, dict]:
     """
     Convenience wrapper that creates the Sub2APIClient, resolves the group,
@@ -886,6 +1412,9 @@ async def get_chatgpt_token_oauth(
         redirect_uri=sub2api_redirect_uri,
         profile_dir=profile_dir,
         headless=headless,
+        log=log,
+        account_concurrency=account_concurrency,
+        account_priority=account_priority,
     )
     if isinstance(metadata, dict):
         metadata.setdefault("sub2api_group_name", sub2api_group_name)
