@@ -74,6 +74,9 @@ function statusBadge(status) {
   const cls = {
     done: 'badge-done', running: 'badge-running', pending: 'badge-pending',
     failed: 'badge-failed', active: 'badge-active',
+    success: 'badge-done', alive: 'badge-active',
+    dead: 'badge-failed', error: 'badge-failed',
+    unknown: 'badge-disabled',
   }[status] || 'badge-disabled';
   return `<span class="status-badge ${cls}">${status}</span>`;
 }
@@ -92,8 +95,8 @@ function openModal(title, bodyHtml) {
 
 const TAB_TITLES = {
   dashboard: ['Dashboard', 'Overview of your auth retrieval system'],
-  accounts: ['Accounts', 'Manage ChatGPT accounts in CliProxyAPI'],
-  config: ['Config Editor', 'Manage CliProxyAPI configuration'],
+  accounts: ['Accounts', 'Manage saved ChatGPT accounts, credentials and exports'],
+  config: ['Config Editor', 'Manage sub2api and CliProxyAPI configuration'],
   jobs: ['Token Jobs', 'Live view of token retrieval jobs'],
 };
 
@@ -109,8 +112,11 @@ function switchTab(name) {
   document.getElementById('page-subtitle').textContent = subtitle;
 
   // Load tab data
-  if (name === 'accounts') loadAccounts();
-  if (name === 'config') loadConfig();
+  if (name === 'accounts') loadSavedAccounts();
+  if (name === 'config') {
+    loadConfig();
+    loadSub2APIConfigForm();
+  }
   if (name === 'jobs') loadJobs();
 }
 
@@ -158,6 +164,48 @@ async function loadProxyStatus() {
   }
 }
 
+async function loadSub2APIConfig() {
+  try {
+    const cfg = await api('GET', '/admin/sub2api/config');
+    const el = document.getElementById('stat-sub2api');
+    const configured = cfg.has_admin_token || cfg.has_admin_credentials;
+    el.textContent = configured ? 'Configured' : 'Not Configured';
+    el.style.color = configured ? 'var(--success)' : 'var(--danger)';
+  } catch (e) {
+    document.getElementById('stat-sub2api').textContent = 'Unknown';
+    document.getElementById('stat-sub2api').style.color = 'var(--danger)';
+  }
+}
+
+async function loadSub2APIGroups() {
+  const selects = ['quick-group', 'acc-group']
+    .map(id => document.getElementById(id))
+    .filter(Boolean);
+  if (!selects.length) return;
+  try {
+    const data = await api('GET', '/admin/sub2api/groups');
+    // Same rule as sub2api's account form: same-platform groups plus composite
+    // groups (composite groups can schedule accounts of any concrete platform).
+    const groups = (data.groups || []).filter(g =>
+      ((g.platform || 'openai') === 'openai' || g.platform === 'composite') &&
+      (!g.status || g.status === 'active')
+    );
+    const names = groups.map(g => g.name);
+    const fallback = data.default_available && names.includes(data.default_group)
+      ? data.default_group
+      : (names[0] || '');
+    selects.forEach(sel => {
+      const prev = sel.value;
+      sel.innerHTML = groups.length
+        ? groups.map(g => `<option value="${escHtml(g.name)}">${escHtml(g.name)}</option>`).join('')
+        : '<option value="">No OpenAI group found</option>';
+      sel.value = (prev && names.includes(prev)) ? prev : fallback;
+    });
+  } catch (e) {
+    // Keep the placeholder option; submitting without a group uses the server default.
+  }
+}
+
 async function loadConfigSummary() {
   try {
     const cfg = await api('GET', '/admin/config');
@@ -197,18 +245,88 @@ async function loadConfigSummary() {
   }
 }
 
+// ── Credential Parser (auto-detect ---- or |, multi-line) ───────────────────
+
+function parseCredentialLines(raw) {
+  const lines = raw.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const valid = [];
+  const invalid = [];
+
+  lines.forEach((line, idx) => {
+    let sep = null;
+    if (line.includes('----')) sep = '----';
+    else if (line.includes('|')) sep = '|';
+
+    if (!sep) {
+      invalid.push({ lineNum: idx + 1, line });
+      return;
+    }
+
+    const first = line.indexOf(sep);
+    const email = line.slice(0, first).trim();
+    const rest = line.slice(first + sep.length);
+    const second = rest.indexOf(sep);
+    const password = (second === -1 ? rest : rest.slice(0, second)).trim();
+    const totp = (second === -1 ? '' : rest.slice(second + sep.length)).trim();
+
+    if (!email || !password) {
+      invalid.push({ lineNum: idx + 1, line });
+      return;
+    }
+    valid.push({ email, password, totp, sep });
+  });
+
+  return { valid, invalid, total: lines.length };
+}
+
+function updateCredsPreview(textareaId, hintId, defaultHtml) {
+  const el = document.getElementById(textareaId);
+  const hint = document.getElementById(hintId);
+  if (!el || !hint) return;
+  const raw = el.value.trim();
+  if (!raw) {
+    hint.innerHTML = defaultHtml;
+    hint.style.color = '';
+    return;
+  }
+  const { valid, invalid } = parseCredentialLines(raw);
+  const with2fa = valid.filter(v => v.totp).length;
+  if (invalid.length > 0) {
+    const badLines = invalid.map(i => `#${i.lineNum}`).join(', ');
+    hint.textContent = `Detected ${valid.length} valid, ${invalid.length} invalid (line ${badLines})`;
+    hint.style.color = 'var(--danger)';
+  } else {
+    hint.textContent = `Detected ${valid.length} account${valid.length !== 1 ? 's' : ''} (${with2fa} with 2FA)`;
+    hint.style.color = 'var(--success)';
+  }
+}
+
 // ── Quick Add (Dashboard) ─────────────────────────────────────────────────────
 
 async function submitQuickAdd() {
   const creds = document.getElementById('quick-creds').value.trim();
-  const saveProxy = document.getElementById('quick-save-proxy').checked;
+  const group = (document.getElementById('quick-group')?.value || '').trim();
   if (!creds) { toast('Enter credentials first', 'warning'); return; }
+
+  const { valid, invalid } = parseCredentialLines(creds);
+  if (invalid.length > 0) {
+    toast(`Invalid format on line ${invalid[0].lineNum}`, 'error');
+    return;
+  }
 
   setLoading('quick-add-btn', true);
   try {
-    const job = await api('POST', '/token', { credentials: creds, save_to_proxy: saveProxy });
-    toast(`Job submitted: ${job.job_id.slice(0, 8)}…`, 'success');
+    const payload = { credentials: creds };
+    if (group) payload.sub2api_group = group;
+    if (valid.length === 1) {
+      const job = await api('POST', '/token', payload);
+      toast(`Job submitted: ${job.job_id.slice(0, 8)}…`, 'success');
+    } else {
+      const res = await api('POST', '/token/batch', payload);
+      toast(`Submitted ${res.count} jobs`, 'success');
+    }
     document.getElementById('quick-creds').value = '';
+    updateCredsPreview('quick-creds', 'quick-creds-hint', 'Auto-detects <code>----</code> or <code>|</code> per line (Cmd/Ctrl+Enter to submit)');
     switchTab('jobs');
     startJobPolling();
   } catch (e) {
@@ -243,13 +361,78 @@ async function serviceAction(action) {
 
 // ── Accounts Tab ──────────────────────────────────────────────────────────────
 
-async function loadAccounts() {
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+function exportTimestamp() {
+  const d = new Date();
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+function downloadJsonFile(filename, data) {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function fetchSavedAccountExport(savedId) {
+  const res = await fetch(API + `/admin/saved-accounts/${encodeURIComponent(savedId)}/export`);
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.json()).detail || ''; } catch {}
+    throw new Error(`HTTP ${res.status}: ${detail || res.statusText}`);
+  }
+  return res.json();
+}
+
+async function copySavedAccountJson(savedId) {
+  try {
+    const payload = await fetchSavedAccountExport(savedId);
+    copyText(JSON.stringify(payload, null, 2));
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  }
+}
+
+async function exportSavedAccountJson(savedId, email) {
+  try {
+    const payload = await fetchSavedAccountExport(savedId);
+    const base = String(email || 'account').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40);
+    downloadJsonFile(`sub2api-account-${base}-${exportTimestamp()}.json`, payload);
+    toast('sub2api JSON exported', 'success');
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  }
+}
+
+function formatTokenExpiry(unixSeconds) {
+  if (!unixSeconds) return '—';
+  return new Date(unixSeconds * 1000).toLocaleString();
+}
+
+function formatSavedAt(acc) {
+  if (acc.saved_at_ts) return new Date(acc.saved_at_ts * 1000).toLocaleString();
+  return acc.saved_at || '—';
+}
+
+async function loadSavedAccounts() {
   const wrap = document.getElementById('accounts-table-wrap');
+  if (!wrap) return;
   wrap.innerHTML = '<div class="loading-state"><div class="spinner"></div><span>Loading…</span></div>';
   try {
-    const accounts = await api('GET', '/admin/accounts');
-    document.getElementById('stat-accounts').textContent = accounts.length;
-    document.getElementById('badge-accounts').textContent = accounts.length;
+    const data = await api('GET', '/admin/saved-accounts');
+    const accounts = data.accounts || [];
+    const statEl = document.getElementById('stat-accounts');
+    const badgeEl = document.getElementById('badge-accounts');
+    if (statEl) statEl.textContent = accounts.length;
+    if (badgeEl) badgeEl.textContent = accounts.length;
 
     if (!accounts.length) {
       wrap.innerHTML = `<div class="empty-state">
@@ -257,85 +440,181 @@ async function loadAccounts() {
           <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
           <circle cx="9" cy="7" r="4"/>
         </svg>
-        <p>No auth accounts found in ~/.cli-proxy-api</p>
+        <p>No accounts yet. Add email / password / 2FA above — the credentials and login result are saved here automatically.</p>
       </div>`;
       return;
     }
 
     const rows = accounts.map(acc => {
-      const disabled = acc.disabled;
-      const expiry = acc.expired ? new Date(acc.expired).toLocaleDateString() : '—';
+      const savedId = escJs(acc.id || '');
+      const email = escJs(acc.email || '');
+      const groupName = escJs(acc.sub2api_group_name || '');
+      const probe = acc.probe || {};
+      const loginStatus = acc.login_status || 'unknown';
+      const hasLogin = !!acc.has_login;
+      const credsInfo = [
+        acc.has_password ? 'password saved' : 'no password',
+        acc.has_totp ? '2FA saved' : 'no 2FA secret',
+      ].join(' · ');
+      const accountLabel = acc.sub2api_account_id != null
+        ? `sub2api #${escHtml(acc.sub2api_account_id)}`
+        : '—';
+      const groupLabel = acc.sub2api_group_name
+        ? escHtml(acc.sub2api_group_name) + (acc.sub2api_group_id != null ? ` (#${escHtml(acc.sub2api_group_id)})` : '')
+        : (acc.sub2api_group_id != null ? `#${escHtml(acc.sub2api_group_id)}` : '—');
+      const loginDetail = acc.login_error
+        ? `<div class="job-error">${escHtml(acc.login_error)}</div>`
+        : (acc.last_login_at_ts
+            ? `<div class="job-meta">${escHtml(new Date(acc.last_login_at_ts * 1000).toLocaleString())}</div>`
+            : '');
+      const checkedAt = probe.checked_at_ts
+        ? new Date(probe.checked_at_ts * 1000).toLocaleString()
+        : '';
+      const probeDetail = probe.message
+        ? `<div class="job-meta">${escHtml(probe.message)}${probe.latency_ms != null ? ` · ${escHtml(probe.latency_ms)} ms` : ''}${checkedAt ? ` · ${escHtml(checkedAt)}` : ''}</div>`
+        : (checkedAt ? `<div class="job-meta">${escHtml(checkedAt)}</div>` : '');
+      const loginGroupArg = groupName ? `'${groupName}'` : "''";
       return `
         <tr>
-          <td class="td-primary">${escHtml(acc.filename)}</td>
-          <td>${escHtml(acc.email || '—')}</td>
-          <td>${escHtml(acc.type || '—')}</td>
-          <td>${expiry}</td>
-          <td>${statusBadge(disabled ? 'disabled' : 'active')}</td>
+          <td class="td-primary">${escHtml(acc.email || '—')}<div class="job-meta">${escHtml(credsInfo)}</div></td>
+          <td>${accountLabel}<div class="job-meta">${groupLabel}</div></td>
+          <td>${hasLogin ? escHtml(acc.plan_type || 'openai') : '—'}<div class="job-meta">exp ${escHtml(formatTokenExpiry(acc.expires_at))}</div></td>
+          <td>${statusBadge(loginStatus)}${loginDetail}</td>
+          <td>${statusBadge(probe.status || 'unknown')}${probeDetail}</td>
           <td>
-            <div style="display:flex;gap:6px">
-              <button class="btn btn-ghost btn-sm" onclick="toggleAccount('${escHtml(acc.filename)}', ${!disabled})">
-                ${disabled ? 'Enable' : 'Disable'}
-              </button>
-              <button class="btn btn-danger btn-sm" onclick="deleteAccount('${escHtml(acc.filename)}')">Remove</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button class="btn btn-success btn-sm" id="probe-${savedId}" onclick="probeSavedAccount('${savedId}')">Probe</button>
+              <button class="btn btn-ghost btn-sm" onclick="reloginSavedAccount('${savedId}', ${loginGroupArg})">Login</button>
+              ${hasLogin ? `<button class="btn btn-ghost btn-sm" onclick="copySavedAccountJson('${savedId}')">Copy JSON</button>` : ''}
+              ${hasLogin ? `<button class="btn btn-ghost btn-sm" onclick="exportSavedAccountJson('${savedId}', '${email}')">Export JSON</button>` : ''}
+              <button class="btn btn-ghost btn-sm" onclick="copySavedCredentials('${savedId}')">Copy Creds</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteSavedAccount('${savedId}')">Delete</button>
             </div>
           </td>
-        </tr>
-      `;
+        </tr>`;
     }).join('');
 
     wrap.innerHTML = `
       <div class="table-wrap">
         <table>
           <thead><tr>
-            <th>File</th><th>Email</th><th>Type</th><th>Expiry</th><th>Status</th><th>Actions</th>
+            <th>Email / Credentials</th><th>sub2api Account</th><th>Token</th><th>Last Login</th><th>Liveness</th><th>Actions</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>`;
   } catch (e) {
-    wrap.innerHTML = `<div class="empty-state"><p style="color:var(--danger)">Error: ${e.message}</p></div>`;
+    wrap.innerHTML = `<div class="empty-state"><p style="color:var(--danger)">Error: ${escHtml(e.message)}</p></div>`;
   }
 }
 
-async function toggleAccount(filename, disabled) {
+async function deleteSavedAccount(savedId) {
+  if (!confirm('Delete this saved account and its login info? The sub2api account itself is not affected.')) return;
   try {
-    await api('PATCH', `/admin/accounts/${filename}`, { disabled });
-    toast(`Account ${disabled ? 'disabled' : 'enabled'}`, 'success');
-    loadAccounts();
+    await api('DELETE', `/admin/saved-accounts/${encodeURIComponent(savedId)}`);
+    toast('Saved account deleted', 'info');
+    loadSavedAccounts();
   } catch (e) {
     toast(`Error: ${e.message}`, 'error');
   }
 }
 
-async function deleteAccount(filename) {
-  if (!confirm(`Remove ${filename}? This cannot be undone.`)) return;
+async function copySavedCredentials(savedId) {
   try {
-    await api('DELETE', `/admin/accounts/${filename}`);
-    toast(`Removed ${filename}`, 'success');
-    loadAccounts();
+    const creds = await api('GET', `/admin/saved-accounts/${encodeURIComponent(savedId)}/credentials`);
+    copyText(creds.credentials_line || `${creds.email || ''}----${creds.password || ''}${creds.totp_secret ? `----${creds.totp_secret}` : ''}`);
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  }
+}
+
+async function probeSavedAccount(savedId) {
+  const btn = document.getElementById('probe-' + savedId);
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Probing…';
+  }
+  try {
+    const res = await api('POST', `/admin/saved-accounts/${encodeURIComponent(savedId)}/probe`, {});
+    const probe = res.probe || {};
+    const alive = probe.status === 'alive';
+    toast(alive ? 'Alive ✓ — token is valid' : `${probe.status || 'error'}: ${probe.message || ''}`, alive ? 'success' : 'warning');
+    await loadSavedAccounts();
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Probe';
+    }
+  }
+}
+
+async function probeAllSavedAccounts() {
+  const btn = document.getElementById('probe-all-btn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Probing…';
+  }
+  try {
+    const res = await api('POST', '/admin/saved-accounts/probe-all', {});
+    const results = res.results || [];
+    const alive = results.filter(r => r.probe && r.probe.status === 'alive').length;
+    toast(`Probed ${results.length} account(s): ${alive} alive`, 'info');
+    await loadSavedAccounts();
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Probe All';
+    }
+  }
+}
+
+async function reloginSavedAccount(savedId, savedGroup) {
+  try {
+    const creds = await api('GET', `/admin/saved-accounts/${encodeURIComponent(savedId)}/credentials`);
+    const group = (savedGroup || (document.getElementById('acc-group')?.value || '')).trim();
+    const payload = {
+      email: creds.email,
+      password: creds.password,
+      totp_secret: creds.totp_secret || '',
+    };
+    if (group) payload.sub2api_group = group;
+    const job = await api('POST', '/token', payload);
+    toast(`Job started: ${job.job_id.slice(0, 8)}… — polling for result`, 'info');
+    switchTab('jobs');
+    startJobPolling();
   } catch (e) {
     toast(`Error: ${e.message}`, 'error');
   }
 }
 
 async function submitAddAccount() {
-  const email = document.getElementById('acc-email').value.trim();
-  const password = document.getElementById('acc-password').value;
-  const totp = document.getElementById('acc-totp').value.trim();
-  const saveProxy = document.getElementById('acc-save-proxy').checked;
+  const creds = document.getElementById('acc-creds').value.trim();
+  const group = (document.getElementById('acc-group')?.value || '').trim();
 
-  if (!email || !password) { toast('Email and password are required', 'warning'); return; }
+  if (!creds) { toast('Enter at least one account', 'warning'); return; }
+
+  const { valid, invalid } = parseCredentialLines(creds);
+  if (invalid.length > 0) {
+    toast(`Invalid format on line ${invalid[0].lineNum} (expected email----password----2fa or email|password|2fa)`, 'error');
+    return;
+  }
 
   setLoading('acc-add-btn', true);
   try {
-    const job = await api('POST', '/token', {
-      email, password, totp_secret: totp, save_to_proxy: saveProxy
-    });
-    toast(`Job started: ${job.job_id.slice(0, 8)}… — polling for result`, 'info');
-    document.getElementById('acc-email').value = '';
-    document.getElementById('acc-password').value = '';
-    document.getElementById('acc-totp').value = '';
+    const payload = { credentials: creds };
+    if (group) payload.sub2api_group = group;
+    if (valid.length === 1) {
+      const job = await api('POST', '/token', payload);
+      toast(`Job started: ${job.job_id.slice(0, 8)}… — polling for result`, 'info');
+    } else {
+      const res = await api('POST', '/token/batch', payload);
+      toast(`Submitted ${res.count} login jobs — polling for results`, 'info');
+    }
+    document.getElementById('acc-creds').value = '';
+    updateCredsPreview('acc-creds', 'acc-creds-preview', 'One account per line. Auto-detects <code>email----password----2fa</code> and <code>email|password|2fa</code> (2FA optional).');
     switchTab('jobs');
     startJobPolling();
   } catch (e) {
@@ -346,6 +625,83 @@ async function submitAddAccount() {
 }
 
 // ── Config Tab ────────────────────────────────────────────────────────────────
+
+async function loadSub2APIConfigForm() {
+  try {
+    const cfg = await api('GET', '/admin/sub2api/config');
+    document.getElementById('sb-base').value = cfg.base || '';
+    document.getElementById('sb-group').value = cfg.group_name || '';
+    document.getElementById('sb-redirect').value = cfg.redirect_uri || '';
+    document.getElementById('sb-profile-dir').value = cfg.profile_dir || '';
+    document.getElementById('sb-admin-email').value = cfg.admin_email || '';
+    document.getElementById('sb-select-business').checked = !!cfg.select_business;
+    document.getElementById('sb-headless').checked = !!cfg.headless;
+    document.getElementById('sb-clear-token').checked = false;
+    document.getElementById('sb-clear-password').checked = false;
+
+    const tokenInput = document.getElementById('sb-admin-token');
+    tokenInput.value = '';
+    tokenInput.placeholder = cfg.has_admin_token
+      ? 'Saved — leave blank to keep'
+      : 'Not set';
+    const passwordInput = document.getElementById('sb-admin-password');
+    passwordInput.value = '';
+    passwordInput.placeholder = cfg.has_admin_password
+      ? 'Saved — leave blank to keep'
+      : 'Not set';
+    const pathEl = document.getElementById('sb-config-path');
+    if (pathEl) pathEl.textContent = cfg.config_path || 'data/sub2api_config.json';
+
+    const groupList = document.getElementById('sb-group-list');
+    if (groupList) {
+      try {
+        const data = await api('GET', '/admin/sub2api/groups');
+        const groups = (data.groups || []).filter(g =>
+          ((g.platform || 'openai') === 'openai' || g.platform === 'composite') &&
+          (!g.status || g.status === 'active')
+        );
+        groupList.innerHTML = groups
+          .map(g => `<option value="${escHtml(g.name)}">${escHtml(g.platform)}</option>`)
+          .join('');
+      } catch (e) {
+        groupList.innerHTML = '';
+      }
+    }
+  } catch (e) {
+    toast(`Error loading sub2api config: ${e.message}`, 'error');
+  }
+}
+
+async function saveSub2APIConfig() {
+  const payload = {
+    base: document.getElementById('sb-base').value.trim(),
+    group_name: document.getElementById('sb-group').value.trim(),
+    redirect_uri: document.getElementById('sb-redirect').value.trim(),
+    select_business: document.getElementById('sb-select-business').checked,
+    headless: document.getElementById('sb-headless').checked,
+    profile_dir: document.getElementById('sb-profile-dir').value.trim(),
+    admin_email: document.getElementById('sb-admin-email').value.trim(),
+    clear_admin_token: document.getElementById('sb-clear-token').checked,
+    clear_admin_password: document.getElementById('sb-clear-password').checked,
+  };
+  const token = document.getElementById('sb-admin-token').value.trim();
+  if (token) payload.admin_token = token;
+  const password = document.getElementById('sb-admin-password').value;
+  if (password) payload.admin_password = password;
+
+  setLoading('sb-save-btn', true);
+  try {
+    await api('PUT', '/admin/sub2api/config', payload);
+    toast('sub2api configuration saved', 'success');
+    await loadSub2APIConfigForm();
+    loadSub2APIConfig();
+    loadSub2APIGroups();
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  } finally {
+    setLoading('sb-save-btn', false);
+  }
+}
 
 async function loadConfig() {
   try {
@@ -464,16 +820,25 @@ async function loadJobs() {
 
     const rows = jobs.map(j => {
       const hasToken = j.status === 'done' && j.token;
+      const savedId = j.saved_id || (j.metadata && j.metadata.saved_id) || '';
+      const sub2apiAccountId = j.metadata && j.metadata.sub2api_account_id;
+      const jobDetail = j.status === 'failed' && j.error
+        ? `<div class="job-error">${escHtml(j.error)}</div>`
+        : (j.status === 'done' && sub2apiAccountId
+            ? `<div class="job-meta">sub2api #${escHtml(sub2apiAccountId)}</div>`
+            : '');
       return `
         <tr>
           <td class="td-primary" style="font-family:var(--font-mono);font-size:12px">${j.job_id.slice(0, 8)}…</td>
           <td>${escHtml(j.email || '—')}</td>
-          <td>${statusBadge(j.status)}</td>
+          <td>${statusBadge(j.status)}${jobDetail}</td>
           <td style="font-size:12px;color:var(--text-muted)">${elapsed(j.created_at)}</td>
           <td>
-            <div style="display:flex;gap:6px">
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
               ${hasToken ? `<button class="btn btn-success btn-sm" onclick="showToken('${j.job_id}')">View Token</button>` : ''}
-              ${j.status === 'failed' ? `<button class="btn btn-ghost btn-sm" onclick="showError('${j.job_id}', '${escHtml(j.error || '')}')">Error</button>` : ''}
+              ${savedId ? `<button class="btn btn-success btn-sm" onclick="copySavedAccountJson('${escJs(savedId)}')">Copy JSON</button>` : ''}
+              ${savedId ? `<button class="btn btn-ghost btn-sm" onclick="exportSavedAccountJson('${escJs(savedId)}', '${escJs(j.email || '')}')">Export JSON</button>` : ''}
+              ${j.status === 'failed' ? `<button class="btn btn-ghost btn-sm" onclick="showError('${j.job_id}')">Error</button>` : ''}
               ${['done','failed'].includes(j.status) ? `<button class="btn btn-ghost btn-sm" onclick="deleteJobUI('${j.job_id}')">Delete</button>` : ''}
             </div>
           </td>
@@ -512,14 +877,19 @@ async function showToken(jobId) {
   }
 }
 
-function showError(jobId, error) {
-  openModal('Job Error', `
-    <p style="color:var(--text-muted);margin-bottom:10px">Job ID: <code style="font-size:11px">${jobId}</code></p>
-    <div class="token-display" style="color:var(--danger)">${escHtml(error)}</div>
-    <div class="token-actions">
-      <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
-    </div>
-  `);
+async function showError(jobId) {
+  try {
+    const job = await api('GET', `/job/${jobId}`);
+    openModal('Job Error', `
+      <p style="color:var(--text-muted);margin-bottom:10px">Job ID: <code style="font-size:11px">${escHtml(jobId)}</code></p>
+      <div class="token-display" style="color:var(--danger)">${escHtml(job.error || 'No error message was recorded.')}</div>
+      <div class="token-actions">
+        <button class="btn btn-ghost btn-sm" onclick="closeModal()">Close</button>
+      </div>
+    `);
+  } catch (e) {
+    toast(`Error: ${e.message}`, 'error');
+  }
 }
 
 async function deleteJobUI(jobId) {
@@ -552,6 +922,9 @@ function refreshAll() {
   loadHealth();
   loadProxyStatus();
   loadConfigSummary();
+  loadSub2APIConfig();
+  loadSub2APIGroups();
+  loadSavedAccounts();
   const btn = document.getElementById('refresh-btn');
   btn.disabled = true;
   setTimeout(() => btn.disabled = false, 1000);
@@ -574,16 +947,29 @@ document.addEventListener('DOMContentLoaded', () => {
   loadHealth();
   loadProxyStatus();
   loadConfigSummary();
+  loadSub2APIConfig();
+  loadSub2APIGroups();
+  loadSavedAccounts();
 
   // Periodic refresh
   healthInterval = setInterval(loadHealth, 10000);
   proxyStatusInterval = setInterval(loadProxyStatus, 15000);
+  setInterval(loadSub2APIConfig, 30000);
 
   // Start job polling
   startJobPolling();
 
-  // Enter key on quick-add
-  document.getElementById('quick-creds').addEventListener('keydown', e => {
-    if (e.key === 'Enter') submitQuickAdd();
+  // Live credential preview & Cmd/Ctrl+Enter submit
+  const quickEl = document.getElementById('quick-creds');
+  quickEl.addEventListener('input', () => {
+    updateCredsPreview('quick-creds', 'quick-creds-hint', 'Auto-detects <code>----</code> or <code>|</code> per line (Cmd/Ctrl+Enter to submit)');
+  });
+  quickEl.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submitQuickAdd();
+  });
+
+  const accEl = document.getElementById('acc-creds');
+  accEl.addEventListener('input', () => {
+    updateCredsPreview('acc-creds', 'acc-creds-preview', 'One account per line. Auto-detects <code>email----password----2fa</code> and <code>email|password|2fa</code> (2FA optional).');
   });
 });

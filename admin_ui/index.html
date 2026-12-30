@@ -124,7 +124,7 @@
             </div>
             <div class="stat-body">
               <div class="stat-value" id="stat-accounts">0</div>
-              <div class="stat-label">Auth Accounts</div>
+              <div class="stat-label">Saved Accounts</div>
             </div>
           </div>
           <div class="stat-card">
@@ -136,6 +136,18 @@
             <div class="stat-body">
               <div class="stat-value" id="stat-proxy">—</div>
               <div class="stat-label">Proxy Status</div>
+            </div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon stat-icon-blue">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+              </svg>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value" id="stat-sub2api">—</div>
+              <div class="stat-label">sub2api Backend</div>
             </div>
           </div>
         </div>
@@ -154,16 +166,16 @@
           <div class="card-body">
             <div class="quick-add-form">
               <div class="form-group">
-                <label class="form-label">Credentials</label>
-                <input type="text" class="form-input" id="quick-creds" placeholder="email|password|2fa_secret (2fa optional)" autocomplete="off" />
-                <span class="form-hint">Format: email|password or email|password|TOTP_SECRET</span>
+                <label class="form-label">Credentials (supports multi-line)</label>
+                <textarea class="form-input form-textarea" id="quick-creds" rows="3" placeholder="email----password----2fa_secret&#10;email|password|2fa_secret (2fa optional)" autocomplete="off" spellcheck="false"></textarea>
+                <span class="form-hint" id="quick-creds-hint">Auto-detects <code>----</code> or <code>|</code> per line (Cmd/Ctrl+Enter to submit)</span>
               </div>
-              <div class="form-check-row">
-                <label class="checkbox-label">
-                  <input type="checkbox" id="quick-save-proxy" checked />
-                  <span class="checkmark"></span>
-                  Auto-save to CliProxyAPI auth-dir
-                </label>
+              <div class="form-group">
+                <label class="form-label">sub2api Group</label>
+                <select class="form-input form-select" id="quick-group">
+                  <option value="">Default from server</option>
+                </select>
+                <span class="form-hint">The new OpenAI OAuth account is created in this sub2api group.</span>
               </div>
               <button class="btn btn-primary" onclick="submitQuickAdd()" id="quick-add-btn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -251,32 +263,23 @@
           </div>
           <div class="card-body">
             <div class="add-account-form">
-              <div class="form-row">
-                <div class="form-group">
-                  <label class="form-label">Email</label>
-                  <input type="email" class="form-input" id="acc-email" placeholder="user@example.com" autocomplete="email" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">Password</label>
-                  <input type="password" class="form-input" id="acc-password" placeholder="Password" autocomplete="current-password" />
-                </div>
-                <div class="form-group">
-                  <label class="form-label">2FA Secret (optional)</label>
-                  <input type="text" class="form-input" id="acc-totp" placeholder="TOTP base32 secret" autocomplete="off" />
-                </div>
+              <div class="form-group">
+                <label class="form-label">Accounts (supports multi-line, auto-detected)</label>
+                <textarea class="form-input form-textarea" id="acc-creds" rows="5" placeholder="user1@example.com----YourPassword----JBSWY3DPEHPK3PXP&#10;user2@example.com|YourPassword|JBSWY3DPEHPK3PXP" autocomplete="off" spellcheck="false"></textarea>
+                <span class="form-hint" id="acc-creds-preview">One account per line. Auto-detects <code>email----password----2fa</code> and <code>email|password|2fa</code> (2FA optional).</span>
               </div>
-              <div class="form-check-row">
-                <label class="checkbox-label">
-                  <input type="checkbox" id="acc-save-proxy" checked />
-                  <span class="checkmark"></span>
-                  Save token to CliProxyAPI auth-dir automatically
-                </label>
+              <div class="form-group">
+                <label class="form-label">sub2api Group</label>
+                <select class="form-input form-select" id="acc-group">
+                  <option value="">Default from server</option>
+                </select>
+                <span class="form-hint">The new OpenAI OAuth account is created in this sub2api group.</span>
               </div>
               <button class="btn btn-primary" onclick="submitAddAccount()" id="acc-add-btn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
                 </svg>
-                Login & Retrieve Token
+                Login & Retrieve Token(s)
               </button>
             </div>
           </div>
@@ -289,10 +292,16 @@
                 <rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/>
                 <line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/>
               </svg>
-              Auth Accounts in CliProxyAPI
+              Managed Accounts
             </div>
             <div class="card-actions">
-              <button class="btn btn-ghost btn-sm" onclick="loadAccounts()">
+              <button class="btn btn-success btn-sm" onclick="probeAllSavedAccounts()" id="probe-all-btn">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+                </svg>
+                Probe All
+              </button>
+              <button class="btn btn-ghost btn-sm" onclick="loadSavedAccounts()">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
                 </svg>
@@ -301,10 +310,13 @@
             </div>
           </div>
           <div class="card-body p-0">
+            <div class="form-hint" style="padding:12px 20px 0">
+              Each account's original credentials (email / password / 2FA secret) and latest login result are saved automatically. <strong>Probe</strong> checks token liveness against ChatGPT; <strong>Copy JSON / Export JSON</strong> produce a sub2api-importable payload; <strong>Copy Creds</strong> copies <code>email----password----2fa</code>.
+            </div>
             <div id="accounts-table-wrap">
               <div class="loading-state">
                 <div class="spinner"></div>
-                <span>Loading accounts…</span>
+                <span>Loading saved accounts…</span>
               </div>
             </div>
           </div>
@@ -313,6 +325,87 @@
 
       <!-- Config Tab -->
       <div class="tab-content" id="tab-config">
+        <!-- sub2api Backend -->
+        <div class="card" style="margin-bottom:20px;">
+          <div class="card-header">
+            <div class="card-title">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+              </svg>
+              sub2api Backend
+            </div>
+            <div class="card-actions">
+              <button class="btn btn-primary btn-sm" id="sb-save-btn" onclick="saveSub2APIConfig()">Save sub2api Config</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">Base URL</label>
+                <input type="text" class="form-input" id="sb-base" placeholder="https://sub2api.example:8081" autocomplete="off" />
+                <span class="form-hint">sub2api admin API base URL.</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Target Group</label>
+                <input type="text" class="form-input" id="sb-group" list="sb-group-list" placeholder="统一分组" autocomplete="off" />
+                <datalist id="sb-group-list"></datalist>
+                <span class="form-hint">Active OpenAI and composite groups are suggested from the backend.</span>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">Admin API Key / JWT</label>
+                <input type="password" class="form-input" id="sb-admin-token" placeholder="Not set" autocomplete="new-password" />
+                <span class="form-hint">Leave blank to keep the saved token.
+                  <label style="display:inline-flex;align-items:center;gap:6px;margin-left:8px"><input type="checkbox" id="sb-clear-token" /> Clear saved token</label>
+                </span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Admin Email</label>
+                <input type="email" class="form-input" id="sb-admin-email" placeholder="admin@example.com" autocomplete="off" />
+                <span class="form-hint">Used only when no admin token is set.</span>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">Admin Password</label>
+                <input type="password" class="form-input" id="sb-admin-password" placeholder="Not set" autocomplete="new-password" />
+                <span class="form-hint">Leave blank to keep the saved password.
+                  <label style="display:inline-flex;align-items:center;gap:6px;margin-left:8px"><input type="checkbox" id="sb-clear-password" /> Clear saved password</label>
+                </span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">OAuth Redirect URI</label>
+                <input type="text" class="form-input" id="sb-redirect" placeholder="http://localhost:1455/auth/callback" autocomplete="off" />
+                <span class="form-hint">Callback URI passed to the OAuth authorization request.</span>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label class="form-label">Browser Profile Base Directory</label>
+                <input type="text" class="form-input" id="sb-profile-dir" placeholder="~/.sub2api_profiles" autocomplete="off" />
+                <span class="form-hint">Base dir for per-run temporary Chrome profiles.</span>
+              </div>
+              <div class="form-group">
+                <label class="form-label">Browser Options</label>
+                <div class="form-check-row" style="gap:20px;flex-wrap:wrap">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="sb-select-business" />
+                    <span class="checkmark"></span>
+                    Prefer Business/Team workspace
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="sb-headless" />
+                    <span class="checkmark"></span>
+                    Run browser headless
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div class="form-hint">Saved to <code id="sb-config-path">data/sub2api_config.json</code> (0600, gitignored); environment variables are the fallback when no value is saved.</div>
+          </div>
+        </div>
         <div class="config-grid">
           <!-- Core Settings -->
           <div class="card">

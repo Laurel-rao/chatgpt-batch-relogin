@@ -35,3 +35,7 @@ findings.md
 .vscode/
 .idea/
 *.swp
+
+# Persistent login results (contain access / refresh / id tokens)
+data/
+.tmp_sub2api_profiles/

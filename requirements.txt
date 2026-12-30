@@ -1,5 +1,7 @@
 seleniumbase
+patchright
 pyotp
+requests
 fastapi
 uvicorn[standard]
 pyyaml

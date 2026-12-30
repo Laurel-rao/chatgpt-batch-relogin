@@ -45,14 +45,18 @@ RUN wget -q -O /tmp/chrome.deb \
 WORKDIR /app
 COPY requirements.txt .
 COPY browser_core.py .
+COPY oauth_core.py .
+COPY account_store.py .
+COPY account_probe.py .
 COPY api.py .
 COPY get_token.py .
 
-# ─── Python dependencies + SeleniumBase chromedriver ─────────────────────────
-# `sbase get chromedriver` downloads the patched UC-Mode-compatible chromedriver
-# that matches the installed Chrome version.
+# ─── Python dependencies + browser drivers ───────────────────────────────────
+# SeleniumBase patched chromedriver (kept for backward compatibility).
+# Patchright Chrome browser (required by the new OAuth flow).
 RUN pip install --no-cache-dir -r requirements.txt \
-    && sbase get chromedriver latest
+    && sbase get chromedriver latest \
+    && patchright install chrome
 
 # ─── Expose API port ─────────────────────────────────────────────────────────
 EXPOSE 8000
@@ -62,8 +66,13 @@ EXPOSE 8000
 ENV MAX_CONCURRENT_BROWSERS=3
 # Keep finished jobs in memory for 30 minutes
 ENV JOB_TTL_SECONDS=1800
+# Base directory for per-run Patchright browser profiles
+ENV SUB2API_PROFILE_DIR=/tmp/sub2api_profiles
+# Account profiles (credentials + login info + probe results); mount a volume to keep them across containers
+ENV SAVED_ACCOUNTS_DIR=/app/data/saved_accounts
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 # Single worker is required: the semaphore lives in-process memory.
 # Scale horizontally (multiple containers) rather than vertically (multiple workers).
-CMD ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+# xvfb-run provides the virtual display that headed Chrome needs inside the container.
+CMD ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
