@@ -1,388 +1,237 @@
-# ChatGPT2Token
+# sub2api-oauth
 
-**Automated ChatGPT access-token retrieval via the sub2api OpenAI OAuth flow.**
-
-A stealthy Patchright (Playwright fork) browser signs in to OpenAI with email / password / optional TOTP, captures the OAuth callback, and hands the code to a sub2api backend. The backend exchanges it for tokens, stores the new OpenAI OAuth account in the chosen group, and this service returns the access token. It can also write the token to CliProxyAPI's `auth_*.json` directory.
-
-Exposed as a **REST API** with async job queuing (single or batch), a **web admin dashboard**, or callable directly from the **CLI**.
+通过 sub2api 的 OpenAI OAuth 流程登录 ChatGPT 账号，并把账号写入指定的 sub2api 分组。
 
 ---
 
-## Table of Contents
+## 项目名称
 
-- [How it Works](#how-it-works)
-- [Features](#features)
-- [Project Structure](#project-structure)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Configuration](#configuration)
-- [CLI Usage](#cli-usage)
-- [API Usage](#api-usage)
-  - [Endpoints](#endpoints)
-  - [Single Account](#single-account)
-  - [Batch Accounts](#batch-accounts)
-- [Admin Dashboard](#admin-dashboard)
-- [Docker](#docker)
-- [Architecture](#architecture)
-- [Notes](#notes)
+**sub2api-oauth**
+
+本服务对接 **sub2api** 管理接口，完成 OpenAI OAuth 登录、token 兑换和账号入库。调用方提供邮箱、密码和可选的 2FA 密钥；服务向 sub2api 申请授权地址，在浏览器中完成登录，再把授权结果交回 sub2api，在目标分组创建 `platform=openai`、`type=oauth` 的账号。
+
+对外提供 REST API、命令行，以及登录保护的管理后台 `/admin`。
 
 ---
 
-## How it Works
+## 项目功能
 
-1. The service calls sub2api `POST /api/v1/admin/openai/generate-auth-url` and receives an OAuth `auth_url` + `session_id`.
-2. Patchright launches Google Chrome with a **fresh per-run profile**, opens the auth URL, and fills email → password → TOTP (if the account has 2FA) → Business/Team workspace (if enabled and shown).
-3. The browser is redirected to `SUB2API_REDIRECT_URI` (default `http://localhost:1455/auth/callback?code=...&state=...`). Nothing needs to listen on that port — the browser context intercepts the callback, captures its URL from the network request, and shows a local “Login complete” page instead of Chrome's `chrome-error://chromewebdata/`.
-4. The captured `code` + `state` + `session_id` are sent to sub2api `POST /api/v1/admin/openai/exchange-code`, which returns the OpenAI token info (`access_token`, `refresh_token`, `id_token`, `expires_at`, `chatgpt_account_id`, …).
-5. The service creates the OpenAI OAuth account in sub2api (`POST /api/v1/admin/accounts`, `platform=openai`, `type=oauth`, `group_ids=[target group]`), so the account is immediately usable by sub2api.
-6. The original credentials (email / password / 2FA secret, recorded when the job is submitted) and the latest login result are saved to an account profile under `SAVED_ACCOUNTS_DIR` (`data/saved_accounts/` by default). The Accounts tab lists these profiles and can probe token liveness via `GET https://chatgpt.com/backend-api/me`.
-7. The access token is returned in the job result. With `save_to_proxy: true` a full CliProxyAPI `auth_N.json` (access/refresh/id token, expiry, account id) is written to `CLIPROXY_AUTH_DIR`. The admin UI **does not** save to CliProxyAPI; it only creates the sub2api account and returns the token.
+- **对接 sub2api 完成 OAuth 建号**：调用 sub2api 生成授权地址、兑换授权码、创建账号。分组在创建账号时写入，生成授权地址时不选分组。
+- **浏览器登录**：Patchright 驱动本机 Google Chrome，按页面依次处理邮箱、密码、可选 TOTP，以及工作区选择。Business/Team 或 Personal 选完后会点击 Continue。
+- **补齐 sub2api 账号参数**：创建账号时写入并发、优先级、负载因子和计费倍率。随后读取该账号的 `/models`，把模型列表写成 `model_mapping` 再更新回去。并发和优先级可在管理后台配置，默认分别为 `10` 和 `1`。
+- **单条与批量任务**：`POST /api/token`、`POST /api/token/batch`。凭证支持 `email----password----2fa`、`email|password|2fa`，以及带 `账号 / 密码 / 密钥` 标签的行；2FA 可选。批量提交会跳过标题、备注等非账号行。
+- **管理后台**：`/admin` 需登录。可配置 sub2api、添加账号、管理已保存账号、查看任务和登录日志。界面支持中英文，以及浅色 / 深色 / 跟随系统。
+- **账号档案**：按邮箱保存原始凭证、最近一次登录结果和探活状态。列表接口不返回密码、TOTP 密钥或 token。可复制原始凭证，也可导出 sub2api 格式 JSON：`{exported_at, proxies, accounts}`。
+- **存活探测**：用已保存的 access token 请求 `https://chatgpt.com/backend-api/me`，结果记为 `alive` / `dead` / `error`。
+- **后台自动探活与自动重登**：默认开启。探活间隔在配置的最小 / 最大秒数之间随机。token 失效或缺失时，用已保存凭证重新走一遍 sub2api OAuth 建号。封号、需要邮箱验证码、重试次数用尽、没有密码、或该账号已有登录任务时，不再自动重登。
+- **登录日志**：可看全局日志，也可只看某个账号。失败时保存 OpenAI 页面标题、路径、可见文本和截图。日志接口不返回密码、密钥、token 或 OAuth 查询串。
+- **消息通知**：支持 Webhook、企业微信群机器人和 SMTP 邮件。可勾选登录成功、登录失败、账号封禁、探活失效、自动重登。探测发送使用当前表单值，不必先保存。
+- **sub2api 配置与探测**：后台可改 Base URL、管理员凭证、目标分组、回调地址、无头模式、账号并发 / 优先级，以及自动探活参数。可探测 sub2api 是否可达、管理员凭证是否有效。
+- **任务持久化**：登录任务写入 `data/jobs.json`。刷新页面或重启服务后，任务列表仍在；重启前未完成的任务会标为失败。
+- **管理鉴权**：浏览器使用 httpOnly 会话 Cookie，写请求还要带 `X-CSRF-Token`。脚本使用 `Authorization: Bearer` 或 `X-API-Key`。
 
-> `browser_core.py` (direct SeleniumBase chatgpt.com login) is kept for backward compatibility but is no longer used by the API or CLI.
+和 sub2api 的交互顺序：
 
----
+1. `POST /api/v1/admin/openai/generate-auth-url`，提交 `redirect_uri`，得到 `auth_url` 和 `session_id`。
+2. 为本次任务新建临时 Chrome 配置，打开授权页，填写邮箱、密码；账号要求 2FA 时再填 TOTP。
+3. 若出现 “Select a workspace”，按配置选择 Business/Team 或 Personal，再点 Continue。
+4. 浏览器跳到 `SUB2API_REDIRECT_URI`（默认 `http://localhost:1455/auth/callback`）。本机不必监听该端口，浏览器上下文会拦截回调并取出 `code` / `state`。
+5. `POST /api/v1/admin/openai/exchange-code`，提交 `session_id`、`code`、`state`、`redirect_uri`，得到 OpenAI token 信息。这一步只兑换 token，不会创建账号。
+6. `POST /api/v1/admin/accounts` 创建账号：`name`、`platform=openai`、`type=oauth`、`credentials`、`group_ids=[目标分组]`，并带上并发、优先级、负载因子、计费倍率。
+7. `GET /api/v1/admin/accounts/{id}/models` 读取模型列表，再 `PUT /api/v1/admin/accounts/{id}` 写回 `model_mapping` 和上述账号参数。
 
-## Features
-
-| Feature | Details |
-|---|---|
-| 🔐 OpenAI OAuth via sub2api | Auth URL generation, code exchange, account creation |
-| 📱 TOTP 2FA | Optional; generated in-process via `pyotp` when the account asks for it |
-| 🏢 Workspace selection | Optional Business/Team workspace picker support |
-| 👥 Single & batch jobs | `POST /token` and `POST /token/batch` (multi-line credentials) |
-| 🗂️ Managed accounts | Accounts tab saves original email / password / 2FA secret and latest login result per email |
-| 🩺 Liveness probe | Per-account or Probe All: token checked against `chatgpt.com/backend-api/me` (alive / dead / error) |
-| 📤 sub2api JSON | Copy or download a sub2api-importable `{exported_at, proxies, accounts:[...]}` payload |
-| ⚙️ Concurrency control | Semaphore caps simultaneous browsers; each job gets an isolated temporary Chrome profile |
-| 🧾 CliProxyAPI persistence | Optional full `auth_N.json` with refresh/id tokens and expiry |
-| 📊 Admin dashboard | Accounts, config, jobs, and sub2api backend status at `/admin` |
-| 🐳 Docker-ready | Chrome + Xvfb included; headed Chrome runs through `xvfb-run` |
+sub2api 管理接口的管理员 API Key（`admin-...` / `adm_sc_...`）放在 `x-api-key`；管理员 JWT 放在 `Authorization: Bearer`。响应使用 `{code, message, data}` 包装。
 
 ---
 
-## Project Structure
+## 项目部署方式
 
-```
-ChatGPT2Token/
-├── oauth_core.py     # Patchright OAuth flow + sub2api HTTP client
-├── account_store.py  # Managed account profiles (credentials + login result + probe) + sub2api JSON export
-├── account_probe.py  # Token liveness probe via chatgpt.com/backend-api/me
-├── api.py            # FastAPI REST service + admin API + serves admin UI
-├── get_token.py      # CLI entrypoint
-├── browser_core.py   # Legacy SeleniumBase direct-login flow (unused by API/CLI)
-├── admin_ui/         # Single-page admin dashboard
-├── tests/            # Unit tests (mocked sub2api/browser flow)
-├── requirements.txt
-├── requirements-dev.txt  # Runtime deps + pytest/httpx
-├── pytest.ini        # Disables SeleniumBase's folder-wiping pytest plugin
-├── .env.example      # Example environment configuration (not auto-loaded)
-├── Dockerfile
-└── AGENTS.md
-```
+### 环境要求
 
----
+- Python 3.10+
+- Node.js 22+ 与 pnpm，用于构建管理后台
+- 本机已安装 Google Chrome（启动参数使用 `channel="chrome"`）
+- 可访问的 **sub2api** 后端，以及下面两种管理员凭证之一：
+  - 管理员 API Key（`admin-...` / `adm_sc_...`）或管理员 JWT，写入 `SUB2API_ADMIN_TOKEN`
+  - 管理员邮箱和密码：`SUB2API_ADMIN_EMAIL` / `SUB2API_ADMIN_PASSWORD`
+- 目标分组 `SUB2API_GROUP_NAME` 必须已在该 sub2api 中存在
+- 无显示器的 Linux 主机需要 Xvfb，或设置 `SUB2API_HEADLESS=true`
 
-## Prerequisites
-
-- **Python** 3.10+
-- **Google Chrome** installed on the host (`channel="chrome"` is used).
-- A **sub2api** backend reachable from this service, plus either:
-  - an admin API key (`admin-...` / `adm_sc_...`) set as `SUB2API_ADMIN_TOKEN`, or
-  - admin email + password (`SUB2API_ADMIN_EMAIL` / `SUB2API_ADMIN_PASSWORD`).
-- The target group name (`SUB2API_GROUP_NAME`) must exist in sub2api. If it does not, the error lists the available groups.
-- On headless Linux hosts, an X display (e.g. `xvfb-run`) is needed unless `SUB2API_HEADLESS=true`.
-
----
-
-## Installation
+### 本地安装
 
 ```bash
-git clone https://github.com/PetterPet01/ChatGPT2Token.git
-cd ChatGPT2Token
+git clone https://github.com/Laurel-rao/sub2api-oauth.git
+cd sub2api-oauth
 
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements-dev.txt   # includes runtime deps + pytest/httpx for tests
-patchright install chrome             # no-op if Google Chrome is already installed
-python -m pytest tests -q
+pip install -r requirements-dev.txt
+patchright install chrome
+
+cd frontend
+pnpm install
+pnpm build
+cd ..
 ```
 
----
-
-## Configuration
-
-Environment variables (see [`.env.example`](.env.example)):
-
-| Variable | Default | Description |
-|---|---|---|
-| `SUB2API_BASE` | `http://127.0.0.1:8080` | sub2api backend base URL |
-| `SUB2API_ADMIN_TOKEN` | — | Admin API key (`admin-...` / `adm_sc_...`) or admin JWT. API keys are sent as `x-api-key`, JWTs as `Authorization: Bearer` |
-| `SUB2API_ADMIN_EMAIL` | — | Admin email, used when no token is set |
-| `SUB2API_ADMIN_PASSWORD` | — | Admin password, used when no token is set |
-| `SUB2API_GROUP_NAME` | `codex` | Default target group name (must exist; the admin UI lists active OpenAI and composite groups and lets you pick one per submission) |
-| `SUB2API_REDIRECT_URI` | `http://localhost:1455/auth/callback` | OAuth callback URI registered with the auth flow |
-| `SUB2API_SELECT_BUSINESS` | `true` | Click a Business/Team workspace entry when the picker appears |
-| `SUB2API_PROFILE_DIR` | `~/.sub2api_profiles` | Base directory for per-run temporary Chrome profiles |
-| `SUB2API_HEADLESS` | `false` | Run the browser headless |
-| `MAX_CONCURRENT_BROWSERS` | `3` | Max simultaneous browser jobs |
-| `JOB_TTL_SECONDS` | `1800` | Seconds to keep finished jobs in memory |
-| `SAVED_ACCOUNTS_DIR` | `./data/saved_accounts` | Directory for account profiles (original credentials + login info + probe results). Files are 0600 and `data/` is gitignored |
-| `SUB2API_CONFIG_PATH` | `./data/sub2api_config.json` | Values saved from the Config tab (base, admin token/email/password, group, redirect URI, browser options). Overrides env defaults on restart; file is 0600 and gitignored |
-| `CLIPROXY_CONFIG_PATH` | `/home/pet/cliproxyapi/config.yaml` | CliProxyAPI config file |
-| `CLIPROXY_AUTH_DIR` | `~/.cli-proxy-api` | CliProxyAPI auth JSON directory |
-
-The `.env` file is **not** loaded automatically. Export the variables, e.g.:
+`.env` 不会自动加载。需要时先导出变量：
 
 ```bash
+cp .env.example .env
 set -a && source .env && set +a
 ```
 
-> The default group name is `codex` for compatibility with the original standalone script. If that group does not exist, the admin UI automatically selects the first active OpenAI group from `GET /admin/sub2api/groups`; API/CLI callers should pass `sub2api_group` / `SUB2API_GROUP_NAME` explicitly. A failed lookup lists the available groups.
+至少配置 `SUB2API_BASE`、sub2api 管理员凭证和目标分组。管理后台密码与 API Token 可写在环境变量里；留空时，服务第一次启动会生成并只在日志里打印一次。
 
----
-
-## CLI Usage
-
-```bash
-python3 get_token.py "email|password|totp_secret"
-python3 get_token.py "email----password----totp_secret"
-```
-
-The 2FA secret is optional (`email|password` works for accounts without 2FA). Both delimiters are auto-detected, so a line copied from the admin UI's format also works.
-
-**Example:**
-
-```bash
-export SUB2API_BASE="https://your-sub2api.example"
-export SUB2API_ADMIN_TOKEN="admin-..."
-export SUB2API_GROUP_NAME="your-group"
-
-python3 get_token.py "user@example.com----MyPassword123----JBSWY3DPEHPK3PXP"
-```
-
-**Output:**
-
-```
-[*] Starting sub2api OAuth login flow...
-[*] Requesting OpenAI OAuth URL from sub2api...
-[*] Opening authorization URL in browser...
-...
-==================================================
-ACCESS TOKEN:
-eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9...
-==================================================
-
-[*] sub2api account id: 123
-```
-
----
-
-## API Usage
-
-Start the server (single worker):
+启动服务时必须使用单进程：
 
 ```bash
 uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
-Interactive docs at **[http://localhost:8000/docs](http://localhost:8000/docs)**.
+打开 `http://localhost:8000/admin` 登录。接口文档在 `http://localhost:8000/docs`。
 
-### Endpoints
-
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/token` | Submit a login job → returns `job_id` immediately (HTTP 202) |
-| `POST` | `/token/batch` | Submit multiple logins from multi-line credentials or an `accounts` list |
-| `GET` | `/job/{job_id}` | Poll job status / retrieve the access token and metadata |
-| `DELETE` | `/job/{job_id}` | Delete a finished job from memory |
-| `GET` | `/jobs` | List all in-memory jobs |
-| `GET` | `/health` | Liveness check + sub2api configuration flags |
-| `GET` | `/admin/sub2api/config` | Non-sensitive sub2api configuration summary |
-| `GET` | `/admin/sub2api/groups` | List sub2api groups (with `default_group` / `default_available`) for the UI group picker |
-| `GET` | `/admin/saved-accounts` | List managed accounts (summaries only — never passwords, TOTP secrets or tokens) |
-| `GET` | `/admin/saved-accounts/{id}/credentials` | Original saved credentials (`email----password----totp`) for Copy Creds / re-login |
-| `GET` | `/admin/saved-accounts/{id}/export` | sub2api-format JSON payload (importable via sub2api Import Data) |
-| `POST` | `/admin/saved-accounts/{id}/probe` | Probe token liveness; result is persisted on the account |
-| `POST` | `/admin/saved-accounts/probe-all` | Probe all managed accounts |
-| `DELETE` | `/admin/saved-accounts/{id}` | Delete the managed account profile (sub2api account is not touched) |
-| `GET` | `/admin/accounts` | Legacy: list CliProxyAPI auth files |
-| `DELETE` | `/admin/accounts/{filename}` | Legacy: remove a CliProxyAPI auth file |
-| `PATCH` | `/admin/accounts/{filename}` | Legacy: toggle the `disabled` flag |
-| `GET/PUT/PATCH` | `/admin/config` | Read / write / patch CliProxyAPI config.yaml |
-| `GET/POST` | `/admin/cliproxy/{status,start,restart,stop,enable}` | CliProxyAPI service control |
-| `GET` | `/admin` | Web admin dashboard |
-
-### Single Account
-
-**1. Submit a job:**
+命令行取号：
 
 ```bash
-curl -s -X POST http://localhost:8000/token \
+python3 get_token.py "user@example.com----password----TOTPSECRET"
+python3 get_token.py "user@example.com|password|TOTPSECRET"
+```
+
+脚本调用受保护接口时带上本服务的 API Token：
+
+```bash
+curl -s -X POST http://localhost:8000/api/token \
   -H "Content-Type: application/json" \
-  -d '{
-    "credentials": "user@example.com----MyPassword123----JBSWY3DPEHPK3PXP",
-    "save_to_proxy": false,
-    "sub2api_group": "codex"
-  }'
+  -H "X-API-Key: $ADMIN_API_TOKEN" \
+  -d '{"credentials":"user@example.com----password----TOTPSECRET","sub2api_group":"codex"}'
 ```
 
-Or use individual fields (`email`, `password`, `totp_secret`; 2FA optional). `sub2api_group` and `select_business` are optional per-request overrides. `credentials` also accepts the pipe format `email|password|totp`.
+返回 `job_id` 后轮询 `GET /api/job/{job_id}`，直到 `status` 为 `done` 或 `failed`。成功后账号已经写入 sub2api 目标分组。
 
-**Response (HTTP 202 — immediate):**
-
-```json
-{
-  "job_id": "a3f1c7d2-...",
-  "status": "pending",
-  "poll_url": "/job/a3f1c7d2-..."
-}
-```
-
-**2. Poll for the result** (login takes ~30–90 s):
+### Docker
 
 ```bash
-curl http://localhost:8000/job/a3f1c7d2-...
-```
-
-```json
-{
-  "job_id": "a3f1c7d2-...",
-  "email": "user@example.com",
-  "status": "done",
-  "token": "eyJhbGciOiJSUzI1NiIs...",
-  "error": null,
-  "metadata": {
-    "access_token": "eyJ...",
-    "refresh_token": "v1...",
-    "id_token": "eyJ...",
-    "expires_at": 1798599999,
-    "email": "user@example.com",
-    "chatgpt_account_id": "acct-...",
-    "sub2api_account_id": 123,
-    "sub2api_account_name": "user@example.com",
-    "sub2api_group_id": 3
-  },
-  "created_at": 1798599000.0,
-  "finished_at": 1798599050.3
-}
-```
-
-When `save_to_proxy: true`, a full `auth_N.json` is also written to `CLIPROXY_AUTH_DIR`. If that write fails (for example `~/.cli-proxy-api` is not writable), the job still finishes as `done` and the error is recorded in `metadata.cli_proxy_save_error`.
-
-**3. Clean up:**
-
-```bash
-curl -X DELETE http://localhost:8000/job/a3f1c7d2-...
-```
-
-**Job status lifecycle:**
-
-```
-pending → running → done
-                 ↘ failed
-```
-
-### Batch Accounts
-
-One account per line, both `----` and `|` delimiters are auto-detected:
-
-```bash
-curl -s -X POST http://localhost:8000/token/batch \
-  -H "Content-Type: application/json" \
-  -d '{
-    "credentials": "user1@example.com----pass1----TOTP1\nuser2@example.com|pass2|TOTP2",
-    "save_to_proxy": true
-  }'
-```
-
-Response contains `count` and a `jobs` array with `job_id` / `poll_url` for each account. Alternatively pass `"accounts": [{"email": "...", "password": "..."}]`. Invalid lines are rejected with the line number.
-
----
-
-## Admin Dashboard
-
-Open **http://localhost:8000/admin** after starting the server. Tabs:
-
-- **Dashboard** — job counts, saved-account count, CliProxyAPI status, sub2api backend status, quick-add (multi-line + sub2api group picker) and service controls.
-- **Accounts** — managed account list. The add form saves email / password / 2FA secret and starts a login; the list shows credentials status, sub2api account/group, token expiry, last login status and probe status. Actions: **Probe**, **Login** again with saved credentials, **Copy JSON**, **Export JSON**, **Copy Creds**, **Delete**. The group picker includes active OpenAI **and composite** groups (e.g. 统一分组).
-- **Config** — edit the **sub2api Backend** card (Base URL, Admin API key/JWT, Admin Email/Password, Target Group with backend group suggestions, OAuth Redirect URI, browser profile dir, Business/Team workspace and headless toggles) and save it to `data/sub2api_config.json`; saved values take effect immediately and override env defaults after restart. Below it is the CliProxyAPI YAML editor. Blank secret fields keep the saved value; clear checkboxes remove it.
-- **Jobs** — live polling table of submitted jobs; failed jobs show the error reason inline (and in the Error modal), successful jobs show their sub2api account id.
-
----
-
-## Docker
-
-```bash
-docker build -t chatgpt2token .
+docker build -t sub2api-oauth .
 docker run -p 8000:8000 \
+  -v "$(pwd)/data:/app/data" \
   -e SUB2API_BASE="https://your-sub2api.example" \
   -e SUB2API_ADMIN_TOKEN="admin-..." \
   -e SUB2API_GROUP_NAME="your-group" \
-  -e SUB2API_HEADLESS=false \
-  chatgpt2token
+  -e ADMIN_PASSWORD="..." \
+  -e ADMIN_API_TOKEN="..." \
+  sub2api-oauth
 ```
 
-The image installs Google Chrome and Xvfb and starts the service through `xvfb-run` so Chrome stays headed for better bot-detection resistance. Set `SUB2API_HEADLESS=true` if you prefer headless Chrome.
+镜像会构建 `frontend/`，安装 Google Chrome 和 Xvfb，并用 `xvfb-run` 启动单进程 uvicorn。需要保留账号档案、任务、日志和管理员凭证时，把 `data/` 挂成卷。容器必须能访问 `SUB2API_BASE`。
 
-**With custom concurrency:**
+### 常用配置
 
-```bash
-docker run -p 8000:8000 \
-  -e MAX_CONCURRENT_BROWSERS=5 \
-  -e JOB_TTL_SECONDS=3600 \
-  ... chatgpt2token
-```
+完整示例见 [`.env.example`](.env.example)。管理后台 Config 页保存的 sub2api、通知和并发设置会写入 `data/`，重启后覆盖同名环境变量。
 
-**CLI mode inside Docker:**
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `SUB2API_BASE` | `http://127.0.0.1:8080` | sub2api 地址 |
+| `SUB2API_ADMIN_TOKEN` | 空 | sub2api 管理员 API Key 或 JWT |
+| `SUB2API_ADMIN_EMAIL` / `SUB2API_ADMIN_PASSWORD` | 空 | 未设置 Token 时，用 sub2api 管理员账号登录 |
+| `SUB2API_GROUP_NAME` | `codex` | 默认目标分组，必须已在 sub2api 中存在 |
+| `SUB2API_REDIRECT_URI` | `http://localhost:1455/auth/callback` | 交给 sub2api 的 OAuth 回调地址 |
+| `SUB2API_SELECT_BUSINESS` | `true` | 出现工作区选择时优先 Business/Team |
+| `SUB2API_HEADLESS` | `false` | 是否无头运行浏览器 |
+| `SUB2API_ACCOUNT_CONCURRENCY` | `10` | 写入 sub2api 账号的并发数 |
+| `SUB2API_ACCOUNT_PRIORITY` | `1` | 写入 sub2api 账号的优先级 |
+| `MAX_CONCURRENT_BROWSERS` | `3` | 本服务同时打开的登录浏览器上限，范围 1–10 |
+| `AUTO_PROBE_ENABLED` | `true` | 是否开启后台自动探活 |
+| `AUTO_PROBE_MIN_SECONDS` / `AUTO_PROBE_MAX_SECONDS` | `180` / `600` | 自动探活随机间隔 |
+| `AUTO_RELOGIN_MAX_RETRIES` | `3` | 自动重登次数上限 |
+| `ADMIN_USERNAME` | `admin` | 本服务管理后台用户名 |
+| `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` | 空 | 本服务后台密码和脚本 Token，留空则首次启动生成 |
+| `AUTH_COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true` |
 
-```bash
-docker run --rm \
-  -e SUB2API_BASE=... -e SUB2API_ADMIN_TOKEN=... \
-  chatgpt2token \
-  python3 get_token.py "user@example.com|MyPassword123|SECRET"
-```
+`SUB2API_ACCOUNT_CONCURRENCY` 是写入 sub2api 账号的并发，`MAX_CONCURRENT_BROWSERS` 是本服务同时登录的浏览器数量，两者不是同一个参数。
+
+`data/` 含凭证、token、任务和管理员密钥，权限为 0600，且已被 gitignore。不要提交该目录。
 
 ---
 
-## Architecture
+## 项目结构
 
 ```
-Client
-  │
-  │  POST /token {credentials, save_to_proxy, ...}
-  ▼
-FastAPI (api.py)
-  │   ← returns job_id immediately (HTTP 202)
-  │
-  │  background task
-  ▼
-asyncio.Semaphore  ← caps MAX_CONCURRENT_BROWSERS parallel browsers
-  │
-  ▼
-get_chatgpt_token_oauth()  (oauth_core.py)
-  │
-  ├── sub2api: generate-auth-url → auth_url + session_id
-  ├── Patchright + Chrome (fresh temp profile)
-  │     ├── email → Continue
-  │     ├── password
-  │     ├── TOTP (only if prompted; requires totp_secret)
-  │     ├── Business/Team workspace (optional)
-  │     └── wait for localhost callback → code + state
-  ├── sub2api: exchange-code(session_id, code, state) → token info
-  ├── sub2api: create account (platform=openai, type=oauth, group_ids=[group])
-  └── return access_token + metadata
+sub2api-oauth/
+├── api.py                 # FastAPI 服务、管理接口、任务队列，并托管 /admin
+├── oauth_core.py          # Patchright 登录流程和 sub2api HTTP 客户端
+├── get_token.py           # 命令行入口
+├── auth.py                # 本服务管理后台登录、会话 Cookie、CSRF、API Token
+├── credential_parse.py    # 凭证行解析
+├── account_store.py       # 本地账号档案和 sub2api JSON 导出
+├── account_probe.py       # token 存活探测
+├── auto_relogin.py        # 自动重登判定
+├── auto_probe_runtime.py  # 后台自动探活循环
+├── job_store.py           # 登录任务持久化
+├── login_log.py           # 登录日志和失败截图
+├── notify.py              # Webhook / 企业微信 / 邮件通知
+├── browser_core.py        # 旧版 SeleniumBase 直登，API / CLI 不再使用
+├── frontend/              # React + TypeScript + Vite + shadcn/ui 管理后台
+├── admin_ui/              # frontend/dist 缺失时的旧版页面
+├── tests/                 # pytest，sub2api 与浏览器流程使用 mock
+├── data/                  # 运行时数据，gitignore，不要提交
+├── .env.example
+├── Dockerfile
+├── requirements.txt
+├── requirements-dev.txt
+└── AGENTS.md
 ```
+
+管理后台页面：
+
+- **概览**：任务统计、已保存账号数、sub2api 探测、快速添加
+- **账号**：筛选、探活、重新登录、复制凭证、导出 sub2api JSON
+- **配置**：sub2api 后端、账号并发 / 优先级、通知、自动探活
+- **任务**：登录任务和自动探活任务
+- **日志**：全局或单账号登录日志，失败时可看截图和页面信息
 
 ---
 
-## Notes
+## 使用问题
 
-- **Single worker**: run uvicorn with `--workers 1`. The semaphore lives in-process; multiple workers would each get their own uncoordinated semaphore.
-- **Concurrency**: each browser uses ~300–400 MB RAM. Start with `MAX_CONCURRENT_BROWSERS=3` and scale based on available memory. Each job gets its own temporary Chrome profile (created under `SUB2API_PROFILE_DIR` and removed afterwards), so parallel jobs never share cookies or hit Chrome's profile lock.
-- **Account duplication**: every successful job creates a new OAuth account in the target sub2api group. Re-running the same email creates another account.
-- **Saved account profiles**: credentials and tokens are stored in `SAVED_ACCOUNTS_DIR` with 0600 file permissions; `data/` is gitignored. Summaries never expose secrets; the raw credentials/export endpoints are intended for the local admin UI only.
-- **sub2api config persistence**: the Config tab's sub2api settings (including admin token/password) are stored in `SUB2API_CONFIG_PATH` (default `data/sub2api_config.json`, 0600, gitignored); `GET /admin/sub2api/config` only returns booleans for saved secrets.
-- **Liveness probe**: uses the saved access token against `https://chatgpt.com/backend-api/me`. `200` → `alive`, `401/403` → `dead`, network/other statuses → `error`; results and latency are saved per account.
-- **2FA**: if the account has TOTP enabled, the TOTP secret must be supplied; the flow fails with a clear error if the TOTP prompt appears without one.
-- **Cloudflare / CAPTCHA**: headed Chrome (Xvfb on servers) gives the best results. Manual intervention may occasionally be required for CAPTCHA challenges.
-- **Legacy flow**: `browser_core.py` still works for direct chatgpt.com login but is not wired into the API/CLI.
+**打开 `/admin` 仍是旧页面，或页面空白。**  
+先在 `frontend/` 执行 `pnpm build`。服务优先托管 `frontend/dist`；没有构建产物时才会回退到 `admin_ui/`。
+
+**首次启动不知道后台密码。**  
+未设置 `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` 时，服务会生成它们并只在启动日志打印一次。这是本服务管理后台的凭证，和 sub2api 管理员凭证不是同一套。接口不会再返回这些值。把 `data/` 挂出来，重启后才能继续用同一套生成凭证。
+
+**登录接口返回 401，或保存配置失败。**  
+浏览器请求需要先登录本服务后台。`POST` / `PUT` / `PATCH` / `DELETE` 还要带 `X-CSRF-Token`。脚本改用本服务的 `X-API-Key` 或 `Authorization: Bearer`。
+
+**sub2api 探测失败，或提示管理员未认证。**  
+检查 `SUB2API_BASE` 是否可达，以及 `SUB2API_ADMIN_TOKEN` 或管理员邮箱密码是否正确。API Key 使用 `x-api-key`，JWT 使用 Bearer。
+
+**提示目标分组不存在。**  
+`SUB2API_GROUP_NAME` 或提交时选择的分组必须已在 sub2api 中。管理后台会列出可用的 OpenAI 分组和组合分组。默认值 `codex` 只在该分组确实存在时可用。
+
+**任务显示成功，但 sub2api 账号没有模型或并发不对。**  
+建号会先创建账号，再拉取 `/models` 并写回模型映射、并发和优先级。并发、优先级以管理后台或 `SUB2API_ACCOUNT_CONCURRENCY` / `SUB2API_ACCOUNT_PRIORITY` 为准，默认是 `10` 和 `1`。
+
+**任务一直失败，日志停在邮箱验证码、封号或工作区选择。**  
+需要邮箱验证码或账号已封禁时，任务会失败，自动重登也会停止。Business 账号出现 “Select a workspace” 是正常步骤，流程会选择工作区并点击 Continue。账号开启了 2FA 时必须提供 TOTP 密钥。
+
+**无头模式或服务器上打不开登录页。**  
+确认已安装 Google Chrome。无显示器时用 Xvfb，或设置 `SUB2API_HEADLESS=true`。无头启动会把 User-Agent 里的 `HeadlessChrome` 改成 `Chrome`。遇到验证码时，有界面的 Chrome 成功率更高。
+
+**uvicorn 开了多个 worker 后并发失控。**  
+浏览器并发上限在进程内。必须 `--workers 1`。要提高吞吐，增加容器数量，并按内存调整 `MAX_CONCURRENT_BROWSERS`。每个浏览器大约占用 300–400 MB。
+
+**同一邮箱再次登录后，sub2api 里出现多个账号。**  
+每次成功登录都会在目标分组新建一个 OpenAI OAuth 账号。
+
+**通知探测失败，企业微信返回 93000。**  
+Webhook 地址无效，或机器人已不在群里。探测会使用当前表单内容；完整 URL 和单独的 key 都可以。
+
+**重启后任务还在，但进行中的任务变成失败。**  
+任务列表会从 `data/jobs.json` 恢复。重启时仍为 pending / running 的任务会标记为失败，需要重新提交。
+
+**Docker 构建成功，容器启动报缺模块。**  
+当前 `Dockerfile` 还没有复制 `job_store.py`、`notify.py`、`auto_relogin.py`、`auto_probe_runtime.py`。本地部署请按上面的 Python 方式启动；容器部署前需要先补齐这些文件。
+
+**`.env` 改了却不生效。**  
+本服务不自动读取 `.env`。导出变量后再启动，或在管理后台 Config 页保存。后台已保存的 sub2api 配置优先于环境变量。
