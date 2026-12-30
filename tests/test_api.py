@@ -4,6 +4,7 @@ import json
 import os
 import stat
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -482,6 +483,14 @@ def test_sub2api_config_endpoint(client):
     assert body["base"].startswith("http")
     assert body["has_admin_token"] is True
     assert "secret" not in json.dumps(body).lower()
+    assert body["profile_dir"]
+    assert not str(body["profile_dir"]).startswith(str(Path.home()))
+
+
+def test_job_ttl_defaults_to_seven_days():
+    if os.environ.get("JOB_TTL_SECONDS"):
+        return
+    assert api.JOB_TTL == 7 * 24 * 60 * 60
 
 
 def test_sub2api_config_update_persists_and_hides_secrets(client, monkeypatch, tmp_path):
@@ -516,6 +525,7 @@ def test_sub2api_config_update_persists_and_hides_secrets(client, monkeypatch, t
             "max_concurrent": 4,
             "account_concurrency": 10,
             "account_priority": 1,
+            "account_write_mode": "replace",
             "profile_dir": "/tmp/c2t-profiles",
         },
     )
@@ -532,6 +542,7 @@ def test_sub2api_config_update_persists_and_hides_secrets(client, monkeypatch, t
     assert body["max_concurrent"] == 4
     assert body["account_concurrency"] == 10
     assert body["account_priority"] == 1
+    assert body["account_write_mode"] == "replace"
     assert body["profile_dir"] == "/tmp/c2t-profiles"
     assert "admin-new" not in updated.text
     assert "super-secret-password" not in updated.text

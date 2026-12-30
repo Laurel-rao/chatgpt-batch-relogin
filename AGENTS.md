@@ -26,7 +26,7 @@ Two-service system:
 **Primary flow (`oauth_core.py`, Patchright / async Playwright fork):**
 - `patchright.async_api.async_playwright` → `p.chromium.launch_persistent_context(user_data_dir=..., channel="chrome", headless=SUB2API_HEADLESS, ...)`.
 - Headless Chrome reports `HeadlessChrome` in `navigator.userAgent`. Headless launches rewrite that token to `Chrome` so the login page sees the same UA as headed Chrome.
-- Each job gets a **fresh temporary profile** under `SUB2API_PROFILE_DIR` (removed afterwards) so concurrent jobs never share cookies or the Chrome profile lock.
+- Each job gets a **fresh temporary profile** under `SUB2API_PROFILE_DIR` (removed afterwards) so concurrent jobs never share cookies or the Chrome profile lock. The default is the relative path `data/sub2api_profiles`, resolved from the process working directory on macOS, Linux, and Windows. Empty, legacy, or foreign-OS absolute paths fall back to that default.
 - Human-like helpers: `human_pause()`, `human_move_and_click()`, `human_type()`, `_fill_react_input()`.
 - Login selectors live in `EMAIL_SELECTORS`, `PASSWORD_SELECTORS`, `TOTP_SELECTORS`; polling uses `_wait_for_any_visible` / `_first_visible` because SPA navigation races with `count()` checks.
 - The OAuth callback (`SUB2API_REDIRECT_URI`, default `http://localhost:1455/auth/callback`) needs no local listener. `_attach_callback_interception` registers a context route that fulfills the callback with `_CALLBACK_HTML` and a `request` listener that records the callback URL in `CallbackWatcher` — never rely on `page.url` alone, because an un-intercepted localhost callback turns into `chrome-error://chromewebdata/` and loses `code`/`state`.
@@ -59,17 +59,17 @@ Two-service system:
 - `save_to_proxy: true` (API option only — the admin UI no longer sends it) → persists a full `auth_N.json` (access/refresh/id token, `expired`, `account_id`) in `~/.cli-proxy-api/` for CliProxyAPI. A persistence failure must **not** fail the job: the job stays `done` and the error goes to `metadata.cli_proxy_save_error`.
 
 ### Admin Authentication
-- Admin UI requires login at `/admin`. Auth endpoints: `POST /api/auth/login`, `GET /api/auth/session`, `POST /api/auth/logout`.
+- Admin UI requires login at `/admin`. Auth endpoints: `POST /api/auth/login`, `POST /api/auth/setup`, `GET /api/auth/session`, `POST /api/auth/logout`.
 - Browser clients use the httpOnly SameSite session cookie `c2t_session`; write requests (`POST` / `PUT` / `PATCH` / `DELETE`) must also send `X-CSRF-Token`.
 - Scripts authenticate with `Authorization: Bearer $ADMIN_API_TOKEN` or `X-API-Key`. API-token requests skip CSRF.
-- Public without auth: `GET /api/health`, `POST /api/auth/login`, `GET /api/auth/session`, and the `/admin` HTML plus `/admin/assets/*` or legacy `/admin/static/*`. Everything else under `/api` requires auth.
+- Public without auth: `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/setup` (only while uninitialized), `GET /api/auth/session`, and the `/admin` HTML plus `/admin/assets/*` or legacy `/admin/static/*`. Everything else under `/api` requires auth.
 - Env: `ADMIN_USERNAME` (default `admin`), `ADMIN_PASSWORD`, `ADMIN_API_TOKEN`, `AUTH_SESSION_TTL_SECONDS` (default `86400`), `AUTH_COOKIE_SECURE` (default `false`), `ADMIN_AUTH_PATH` (default `./data/admin_auth.json`).
-- If `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` are unset, the server generates them on first start, stores hashes/secrets in `data/admin_auth.json` (0600, gitignored), and prints them once to the server log. Never document real secret values.
+- If `ADMIN_PASSWORD` is unset and no password hash is stored, the first visit requires `POST /api/auth/setup`. After setup, an API token is generated and stored in `data/admin_auth.json` (0600, gitignored). Never document real secret values.
 - List endpoints never return `ADMIN_PASSWORD` or `ADMIN_API_TOKEN`. `GET /api/auth/session` never returns secrets. Cookie writes need CSRF; API token skips CSRF. `data/admin_auth.json` is gitignored.
 
 ### API Design (`api.py`)
 UI stays at `GET /admin`, `/admin/assets/*`, and legacy `/admin/static/*`. All JSON APIs are under `/api`. Do not change documentation of external sub2api paths such as `/api/v1/admin/openai/generate-auth-url`.
-- `POST /api/auth/login`, `GET /api/auth/session`, `POST /api/auth/logout` → admin login / session / logout.
+- `POST /api/auth/login`, `POST /api/auth/setup`, `GET /api/auth/session`, `POST /api/auth/logout` → admin login / first-run setup / session / logout.
 - `POST /api/token` → returns `job_id` immediately (HTTP 202); `poll_url` is `/api/job/{job_id}`; the OAuth flow runs as an async background task inside the browser semaphore.
 - `POST /api/token/batch` → enqueues one job per account line/list item (HTTP 202).
 - `GET /api/job/{job_id}` → poll until `status` is `done` or `failed`.
@@ -106,17 +106,17 @@ UI stays at `GET /admin`, `/admin/assets/*`, and legacy `/admin/static/*`. All J
 - `POST /api/admin/cliproxy/start|restart|stop|enable` → service lifecycle control.
 - `MAX_CONCURRENT_BROWSERS` env var (default 3) controls the login concurrency cap. The Config tab can override it at runtime (`max_concurrent`, 1–10) and persist it to `SUB2API_CONFIG_PATH`. Batch jobs run concurrently up to this cap; they must not use FastAPI `BackgroundTasks`, which execute sequentially.
 - `LOGIN_LOG_PATH` (default `./data/login_logs.jsonl`) stores sanitized login logs. Browser login failures also save a PNG under `data/login_screenshots/` and record the OpenAI page title, path, and visible text. `GET /api/admin/logs/{id}/screenshot` returns that PNG. List endpoints never return passwords, TOTP secrets, tokens, screenshot bytes, or OAuth query strings.
-- `JOB_TTL_SECONDS` env var (default 1800) auto-evicts old jobs. `JOBS_PATH` (default `./data/jobs.json`) stores the job list across restarts.
+- `JOB_TTL_SECONDS` env var (default 604800, 7 days) auto-evicts old jobs. `JOBS_PATH` (default `./data/jobs.json`) stores the job list across restarts.
 - `CLIPROXY_CONFIG_PATH` env var (default `/home/pet/cliproxyapi/config.yaml`) — path to cliproxyapi config.
 - `CLIPROXY_AUTH_DIR` env var (default `~/.cli-proxy-api`) — auth files directory.
-- sub2api env vars: `SUB2API_BASE` (default `http://127.0.0.1:8080`), `SUB2API_ADMIN_TOKEN` (admin API key `admin-...`/`adm_sc_...` → `x-api-key`, or JWT → Bearer), `SUB2API_ADMIN_EMAIL`/`SUB2API_ADMIN_PASSWORD`, `SUB2API_GROUP_NAME` (default `codex`, must exist on the backend; UI offers active OpenAI + composite groups), `SUB2API_REDIRECT_URI`, `SUB2API_SELECT_BUSINESS`, `SUB2API_PROFILE_DIR`, `SUB2API_HEADLESS`.
+- sub2api env vars: `SUB2API_BASE` (default `http://127.0.0.1:8080`), `SUB2API_ADMIN_TOKEN` (admin API key `admin-...`/`adm_sc_...` → `x-api-key`, or JWT → Bearer), `SUB2API_ADMIN_EMAIL`/`SUB2API_ADMIN_PASSWORD`, `SUB2API_GROUP_NAME` (default `codex`, must exist on the backend; UI offers active OpenAI + composite groups), `SUB2API_REDIRECT_URI`, `SUB2API_SELECT_BUSINESS`, `SUB2API_PROFILE_DIR` (default `data/sub2api_profiles`), `SUB2API_HEADLESS`, `SUB2API_ACCOUNT_WRITE_MODE` (`create` / `update` / `replace`, default `update`).
 - `SAVED_ACCOUNTS_DIR` (default `./data/saved_accounts`) stores one 0600 JSON profile per normalized email: original credentials, latest login metadata, probe result. `data/` is gitignored; never commit it.
 - `SUB2API_CONFIG_PATH` (default `./data/sub2api_config.json`): UI-saved override of the `SUB2API_*` env vars, loaded at startup and preferred over env. Persist via `_persist_sub2api_config()`; the GET endpoint must never return raw `admin_token` / `admin_password`.
 - `NOTIFY_CONFIG_PATH` (default `./data/notify_config.json`): UI-saved notification channels and event filters. File is 0600 and gitignored. Events: `login_success` (default off), `login_failed`, `account_banned`, `probe_dead`, `auto_relogin` (defaults on). Notify send is async; a notify failure must never fail a login job or probe. Messages must never include password, TOTP secret, access/refresh/id tokens, or OAuth query strings.
 - Admin auth env vars: `ADMIN_USERNAME` (default `admin`), `ADMIN_PASSWORD`, `ADMIN_API_TOKEN`, `AUTH_SESSION_TTL_SECONDS` (default `86400`), `AUTH_COOKIE_SECURE` (default `false`), `ADMIN_AUTH_PATH` (default `./data/admin_auth.json`). Generated hashes/secrets persist to `ADMIN_AUTH_PATH` (0600); `data/` is gitignored; never commit it.
 - `get_chatgpt_token_oauth()` / `run_sub2api_oauth()` are **async**; the blocking `requests` calls inside `Sub2APIClient` are offloaded with `asyncio.to_thread`.
 - sub2api admin responses use the `{code, message, data}` envelope — always unwrap via `Sub2APIClient._unwrap` / `_request`.
-- OAuth API contract (verified against backend): `POST /api/v1/admin/openai/generate-auth-url {redirect_uri}` → `{auth_url, session_id}`; `POST /api/v1/admin/openai/exchange-code {session_id, code, state, redirect_uri}` → token info; then `POST /api/v1/admin/accounts {name, platform:"openai", type:"oauth", credentials, group_ids:[id]}` to store the account.
+- OAuth API contract (verified against backend): `POST /api/v1/admin/openai/generate-auth-url {redirect_uri}` → `{auth_url, session_id}`; `POST /api/v1/admin/openai/exchange-code {session_id, code, state, redirect_uri}` → token info; then write the account with `account_write_mode`. Default `update` finds the existing account by saved id or email and `PUT /api/v1/admin/accounts/{id}` with refreshed credentials. `create` always `POST /api/v1/admin/accounts`. `replace` creates first, then `DELETE /api/v1/admin/accounts/{id}` for the old match.
 
 ### Auth JSON format (`~/.cli-proxy-api/auth_N.json`)
 ```json
@@ -163,7 +163,7 @@ Key managed fields:
 The OAuth code is captured from the browser callback URL and exchanged by sub2api; the returned `access_token` (plus `refresh_token` / `id_token` / `expires_at` metadata) is used for the job result and CliProxyAPI auth file. The legacy `browser_core.py` path reads chatgpt.com `/api/auth/session` instead (unrelated to this service's `GET /api/auth/session`).
 
 ## Work Guidance
-- When changing the sub2api client, match the envelope + `session_id` contract above and keep `tests/test_oauth_core.py` passing; `exchange-code` does not create the account — `create_account` must still run.
+- When changing the sub2api client, match the envelope + `session_id` contract above and keep `tests/test_oauth_core.py` passing; `exchange-code` does not write the account — `apply_login_result` must still run. Default write mode is `update`.
 - For browser automation changes in `oauth_core.py`, keep selectors in the module-level tuples and prefer polling (`_wait_for_any_visible`) over immediate `.count()` finite checks; 2FA must remain optional.
 - Keep the localhost callback interception + `CallbackWatcher` intact; `tests/test_browser_callback.py` is the regression test for Chrome's error-page URL loss.
 - In the admin UI, jobs must display `job.error` inline and fetch error details by `job_id` (never interpolate raw error text into an `onclick` string).
@@ -181,13 +181,13 @@ The OAuth code is captured from the browser callback URL and exchanged by sub2ap
 - Keep JSON APIs under `/api`; UI routes stay at `GET /admin`, `/admin/assets/*`, and legacy `/admin/static/*`. `poll_url` must be `/api/job/{job_id}`. Do not rewrite external sub2api paths such as `/api/v1/admin/openai/generate-auth-url`.
 - After changing `frontend/` source, run `cd frontend && pnpm build` so `/admin` serves the new bundle.
 - Admin UI requires login. Browser writes need `c2t_session` + `X-CSRF-Token`; `Authorization: Bearer` / `X-API-Key` skip CSRF. Public routes: `GET /api/health`, login/session, `/admin` HTML/static. Everything else under `/api` requires auth.
-- List endpoints and `GET /api/auth/session` must never return `ADMIN_PASSWORD` or `ADMIN_API_TOKEN`. If those env vars are unset, generate them on first start, persist hashes/secrets to `ADMIN_AUTH_PATH` (0600, gitignored), and print them once to the server log — never commit or document real secret values.
+- List endpoints and `GET /api/auth/session` must never return `ADMIN_PASSWORD` or `ADMIN_API_TOKEN`. Fresh installs without a stored password require first-run setup; after setup the API token is persisted to `ADMIN_AUTH_PATH` (0600, gitignored) — never commit or document real secret values.
 - Do NOT install packages system-wide — use the `web` conda environment.
 
 ## Verification
 - Unit tests: `.venv/bin/python -m pytest tests -q`.
 - CLI: `SUB2API_BASE=... SUB2API_ADMIN_TOKEN=... SUB2API_GROUP_NAME=... .venv/bin/python get_token.py "email|password|totp_secret"` → prints access token.
-- Admin API: `.venv/bin/uvicorn api:app --port 8000 --workers 1` → browse `http://localhost:8000/admin` and sign in. Build the UI first with `cd frontend && pnpm build`. If `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` were generated on first start, copy them from the server log (do not print them in docs). Protected JSON calls use `/api/...` with `-H "X-API-Key: $ADMIN_API_TOKEN"` (or `Authorization: Bearer`). `GET /api/health` is public.
+- Admin API: `.venv/bin/uvicorn api:app --port 8000 --workers 1` → browse `http://localhost:8000/admin`. Fresh installs show the setup page first; already initialized instances show login. Build the UI first with `cd frontend && pnpm build`. If `ADMIN_API_TOKEN` was generated after setup, copy it from the server log or `data/admin_auth.json` (do not print it in docs). Protected JSON calls use `/api/...` with `-H "X-API-Key: $ADMIN_API_TOKEN"` (or `Authorization: Bearer`). `GET /api/health` is public.
 - LLM Proxy: `systemctl --user status cliproxyapi` → confirms port 8317 is listening.
 - Docker: `docker build -t chatgpt-auth . && docker run -p 8000:8000 chatgpt-auth`. The image builds `frontend/` in a Node stage and copies `frontend/dist` into the runtime image.
 

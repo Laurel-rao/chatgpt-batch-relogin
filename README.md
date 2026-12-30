@@ -1,14 +1,14 @@
-# sub2api-oauth
+# chatgpt-batch-relogin
 
-通过 sub2api 的 OpenAI OAuth 流程登录 ChatGPT 账号，并把账号写入指定的 sub2api 分组。
+批量登录 ChatGPT 账号，并在 token 失效后自动重新登录补号，把账号写入指定的 sub2api 分组。
 
 ---
 
 ## 项目名称
 
-**sub2api-oauth**
+**chatgpt-batch-relogin**
 
-本服务对接 **sub2api** 管理接口，完成 OpenAI OAuth 登录、token 兑换和账号入库。调用方提供邮箱、密码和可选的 2FA 密钥；服务向 sub2api 申请授权地址，在浏览器中完成登录，再把授权结果交回 sub2api，在目标分组创建 `platform=openai`、`type=oauth` 的账号。
+本服务对接 **sub2api** 管理接口，完成 OpenAI OAuth 登录、token 兑换和账号入库。调用方提供邮箱、密码和可选的 2FA 密钥；服务向 sub2api 申请授权地址，在浏览器中完成登录，再把授权结果交回 sub2api，在目标分组创建 `platform=openai`、`type=oauth` 的账号。支持批量登录，以及探活失败后的自动补号。
 
 对外提供 REST API、命令行，以及登录保护的管理后台 `/admin`。
 
@@ -16,7 +16,7 @@
 
 ## 项目功能
 
-- **对接 sub2api 完成 OAuth 建号**：调用 sub2api 生成授权地址、兑换授权码、创建账号。分组在创建账号时写入，生成授权地址时不选分组。
+- **对接 sub2api 完成 OAuth 建号**：调用 sub2api 生成授权地址、兑换授权码，再按配置写入账号。默认更新已有账号的 token 等信息，保留账号上的其它数据；也可改成每次新建，或新建后删除旧账号。分组在创建账号时写入，生成授权地址时不选分组。
 - **浏览器登录**：Patchright 驱动本机 Google Chrome，按页面依次处理邮箱、密码、可选 TOTP，以及工作区选择。Business/Team 或 Personal 选完后会点击 Continue。
 - **补齐 sub2api 账号参数**：创建账号时写入并发、优先级、负载因子和计费倍率。随后读取该账号的 `/models`，把模型列表写成 `model_mapping` 再更新回去。并发和优先级可在管理后台配置，默认分别为 `10` 和 `1`。
 - **单条与批量任务**：`POST /api/token`、`POST /api/token/batch`。凭证支持 `email----password----2fa`、`email|password|2fa`，以及带 `账号 / 密码 / 密钥` 标签的行；2FA 可选。批量提交会跳过标题、备注等非账号行。
@@ -37,8 +37,8 @@
 3. 若出现 “Select a workspace”，按配置选择 Business/Team 或 Personal，再点 Continue。
 4. 浏览器跳到 `SUB2API_REDIRECT_URI`（默认 `http://localhost:1455/auth/callback`）。本机不必监听该端口，浏览器上下文会拦截回调并取出 `code` / `state`。
 5. `POST /api/v1/admin/openai/exchange-code`，提交 `session_id`、`code`、`state`、`redirect_uri`，得到 OpenAI token 信息。这一步只兑换 token，不会创建账号。
-6. `POST /api/v1/admin/accounts` 创建账号：`name`、`platform=openai`、`type=oauth`、`credentials`、`group_ids=[目标分组]`，并带上并发、优先级、负载因子、计费倍率。
-7. `GET /api/v1/admin/accounts/{id}/models` 读取模型列表，再 `PUT /api/v1/admin/accounts/{id}` 写回 `model_mapping` 和上述账号参数。
+6. 按账号写入方式处理 sub2api 账号。默认 `update`：先按本地记下的账号 ID 或邮箱找到旧账号，再 `PUT /api/v1/admin/accounts/{id}` 写回 token 等信息；找不到才 `POST /api/v1/admin/accounts` 新建。`create` 每次都新建。`replace` 先新建，再 `DELETE` 匹配到的旧账号。
+7. `GET /api/v1/admin/accounts/{id}/models` 读取模型列表，再 `PUT /api/v1/admin/accounts/{id}` 写回 `model_mapping`。新建时还会写入并发、优先级、负载因子、计费倍率。
 
 sub2api 管理接口的管理员 API Key（`admin-...` / `adm_sc_...`）放在 `x-api-key`；管理员 JWT 放在 `Authorization: Bearer`。响应使用 `{code, message, data}` 包装。
 
@@ -50,18 +50,46 @@ sub2api 管理接口的管理员 API Key（`admin-...` / `adm_sc_...`）放在 `
 
 - Python 3.10+
 - Node.js 22+ 与 pnpm，用于构建管理后台
-- 本机已安装 Google Chrome（启动参数使用 `channel="chrome"`）
+- Google Chrome（启动参数使用 `channel="chrome"`）。支持 macOS、Windows，以及 Linux amd64 / arm64
 - 可访问的 **sub2api** 后端，以及下面两种管理员凭证之一：
   - 管理员 API Key（`admin-...` / `adm_sc_...`）或管理员 JWT，写入 `SUB2API_ADMIN_TOKEN`
   - 管理员邮箱和密码：`SUB2API_ADMIN_EMAIL` / `SUB2API_ADMIN_PASSWORD`
 - 目标分组 `SUB2API_GROUP_NAME` 必须已在该 sub2api 中存在
 - 无显示器的 Linux 主机需要 Xvfb，或设置 `SUB2API_HEADLESS=true`
+- Chrome 临时目录默认是相对路径 `data/sub2api_profiles`，可用 `SUB2API_PROFILE_DIR` 或管理后台改到当前机器上的其他位置
+
+### Linux 裸机安装
+
+Debian / Ubuntu 可直接跑安装脚本。它会安装 Chrome、Xvfb、字体和系统库，创建 `.venv`，并构建管理后台：
+
+```bash
+git clone https://github.com/Laurel-rao/chatgpt-batch-relogin.git
+cd chatgpt-batch-relogin
+bash deploy/linux/install.sh
+```
+
+然后编辑 `.env`，导出变量后启动：
+
+```bash
+set -a && source .env && set +a
+xvfb-run -a .venv/bin/uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
+```
+
+如果要用 systemd，把仓库放到 `/opt/chatgpt-batch-relogin`，再安装 [`deploy/linux/chatgpt-batch-relogin.service`](deploy/linux/chatgpt-batch-relogin.service)：
+
+```bash
+sudo cp deploy/linux/chatgpt-batch-relogin.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now chatgpt-batch-relogin
+```
 
 ### 本地安装
 
+macOS / Linux：
+
 ```bash
-git clone https://github.com/Laurel-rao/sub2api-oauth.git
-cd sub2api-oauth
+git clone https://github.com/Laurel-rao/chatgpt-batch-relogin.git
+cd chatgpt-batch-relogin
 
 python3 -m venv .venv
 source .venv/bin/activate
@@ -74,19 +102,47 @@ pnpm build
 cd ..
 ```
 
-`.env` 不会自动加载。需要时先导出变量：
+Windows PowerShell：
+
+```powershell
+git clone https://github.com/Laurel-rao/chatgpt-batch-relogin.git
+cd chatgpt-batch-relogin
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\install.ps1
+```
+
+也可以手动安装：
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+patchright install chrome
+
+cd frontend
+pnpm install
+pnpm build
+cd ..
+```
+
+`.env` 不会自动加载。macOS / Linux 需要时先导出变量：
 
 ```bash
 cp .env.example .env
 set -a && source .env && set +a
 ```
 
-至少配置 `SUB2API_BASE`、sub2api 管理员凭证和目标分组。管理后台密码与 API Token 可写在环境变量里；留空时，服务第一次启动会生成并只在日志里打印一次。
+Windows 可先复制 `.env.example` 为 `.env`，再运行启动脚本；脚本会把 `.env` 读进当前进程。至少配置 `SUB2API_BASE`、sub2api 管理员凭证和目标分组。全新部署第一次打开 `/admin` 会先进入初始化页。
 
-启动服务时必须使用单进程：
+启动服务时必须使用单进程。Windows 用启动脚本；有界面的桌面也可以直接启动。Linux 无显示器时用 Xvfb：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\start.ps1
+```
 
 ```bash
 uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
+# Linux 服务器：
+xvfb-run -a uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
 ```
 
 打开 `http://localhost:8000/admin` 登录。接口文档在 `http://localhost:8000/docs`。
@@ -97,6 +153,8 @@ uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
 python3 get_token.py "user@example.com----password----TOTPSECRET"
 python3 get_token.py "user@example.com|password|TOTPSECRET"
 ```
+
+Windows 把上面的 `python3` 换成 `py -3` 或 `.venv\Scripts\python.exe`。
 
 脚本调用受保护接口时带上本服务的 API Token：
 
@@ -112,18 +170,27 @@ curl -s -X POST http://localhost:8000/api/token \
 ### Docker
 
 ```bash
-docker build -t sub2api-oauth .
+cp .env.example .env
+# 编辑 .env 中的 SUB2API_BASE、管理员凭证和目标分组
+docker compose up -d --build
+```
+
+也可以不用 Compose：
+
+```bash
+docker build -t chatgpt-batch-relogin .
 docker run -p 8000:8000 \
+  --shm-size=1g \
   -v "$(pwd)/data:/app/data" \
   -e SUB2API_BASE="https://your-sub2api.example" \
   -e SUB2API_ADMIN_TOKEN="admin-..." \
   -e SUB2API_GROUP_NAME="your-group" \
   -e ADMIN_PASSWORD="..." \
   -e ADMIN_API_TOKEN="..." \
-  sub2api-oauth
+  chatgpt-batch-relogin
 ```
 
-镜像会构建 `frontend/`，安装 Google Chrome 和 Xvfb，并用 `xvfb-run` 启动单进程 uvicorn。需要保留账号档案、任务、日志和管理员凭证时，把 `data/` 挂成卷。容器必须能访问 `SUB2API_BASE`。
+镜像支持 Linux `amd64` 和 `arm64`，会构建 `frontend/`，安装对应架构的 Google Chrome 和 Xvfb，并用 `xvfb-run` 启动单进程 uvicorn。`data/` 挂成卷后，账号档案、任务、日志和管理员凭证会保留。容器必须能访问 `SUB2API_BASE`。
 
 ### 常用配置
 
@@ -145,7 +212,8 @@ docker run -p 8000:8000 \
 | `AUTO_PROBE_MIN_SECONDS` / `AUTO_PROBE_MAX_SECONDS` | `180` / `600` | 自动探活随机间隔 |
 | `AUTO_RELOGIN_MAX_RETRIES` | `3` | 自动重登次数上限 |
 | `ADMIN_USERNAME` | `admin` | 本服务管理后台用户名 |
-| `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` | 空 | 本服务后台密码和脚本 Token，留空则首次启动生成 |
+| `ADMIN_PASSWORD` | 空 | 本服务后台密码。留空时，全新部署第一次打开 `/admin` 进入初始化页自行设置 |
+| `ADMIN_API_TOKEN` | 空 | 脚本 Token。初始化完成或已有密码后，如未设置会生成并写入 `data/admin_auth.json` |
 | `AUTH_COOKIE_SECURE` | `false` | HTTPS 部署时设为 `true` |
 
 `SUB2API_ACCOUNT_CONCURRENCY` 是写入 sub2api 账号的并发，`MAX_CONCURRENT_BROWSERS` 是本服务同时登录的浏览器数量，两者不是同一个参数。
@@ -157,7 +225,7 @@ docker run -p 8000:8000 \
 ## 项目结构
 
 ```
-sub2api-oauth/
+chatgpt-batch-relogin/
 ├── api.py                 # FastAPI 服务、管理接口、任务队列，并托管 /admin
 ├── oauth_core.py          # Patchright 登录流程和 sub2api HTTP 客户端
 ├── get_token.py           # 命令行入口
@@ -177,6 +245,9 @@ sub2api-oauth/
 ├── data/                  # 运行时数据，gitignore，不要提交
 ├── .env.example
 ├── Dockerfile
+├── docker-compose.yml
+├── deploy/linux/          # Linux 安装脚本和 systemd 单元
+├── deploy/windows/        # Windows 安装和启动脚本
 ├── requirements.txt
 ├── requirements-dev.txt
 └── AGENTS.md
@@ -197,8 +268,8 @@ sub2api-oauth/
 **打开 `/admin` 仍是旧页面，或页面空白。**  
 先在 `frontend/` 执行 `pnpm build`。服务优先托管 `frontend/dist`；没有构建产物时才会回退到 `admin_ui/`。
 
-**首次启动不知道后台密码。**  
-未设置 `ADMIN_PASSWORD` / `ADMIN_API_TOKEN` 时，服务会生成它们并只在启动日志打印一次。这是本服务管理后台的凭证，和 sub2api 管理员凭证不是同一套。接口不会再返回这些值。把 `data/` 挂出来，重启后才能继续用同一套生成凭证。
+**第一次打开没有登录密码。**  
+全新部署会先进入初始化页：设置管理员用户名和密码，再填写 sub2api 地址与管理员凭证。已经初始化过的实例仍走登录页。如果环境变量里写了 `ADMIN_PASSWORD`，会直接使用该密码，不再弹出设密步骤。
 
 **登录接口返回 401，或保存配置失败。**  
 浏览器请求需要先登录本服务后台。`POST` / `PUT` / `PATCH` / `DELETE` 还要带 `X-CSRF-Token`。脚本改用本服务的 `X-API-Key` 或 `Authorization: Bearer`。
@@ -222,16 +293,22 @@ sub2api-oauth/
 浏览器并发上限在进程内。必须 `--workers 1`。要提高吞吐，增加容器数量，并按内存调整 `MAX_CONCURRENT_BROWSERS`。每个浏览器大约占用 300–400 MB。
 
 **同一邮箱再次登录后，sub2api 里出现多个账号。**  
-每次成功登录都会在目标分组新建一个 OpenAI OAuth 账号。
+默认会更新旧账号。如果配置成了「新建」，每次成功登录都会在目标分组新建一个 OpenAI OAuth 账号。
 
 **通知探测失败，企业微信返回 93000。**  
 Webhook 地址无效，或机器人已不在群里。探测会使用当前表单内容；完整 URL 和单独的 key 都可以。
 
 **重启后任务还在，但进行中的任务变成失败。**  
-任务列表会从 `data/jobs.json` 恢复。重启时仍为 pending / running 的任务会标记为失败，需要重新提交。
+任务列表会从 `data/jobs.json` 恢复，默认保留 7 天。可用 `JOB_TTL_SECONDS` 调整。重启时仍为 pending / running 的任务会标记为失败，需要重新提交。
 
-**Docker 构建成功，容器启动报缺模块。**  
-当前 `Dockerfile` 还没有复制 `job_store.py`、`notify.py`、`auto_relogin.py`、`auto_probe_runtime.py`。本地部署请按上面的 Python 方式启动；容器部署前需要先补齐这些文件。
+**换到 Windows、Linux 或容器后，Chrome 临时目录不可用。**  
+不要保存另一台机器上的绝对路径。默认使用相对目录 `data/sub2api_profiles`。如果旧配置里还留着家目录或 `/tmp` 下的旧路径，服务会回退到这个默认目录。
+
+**Linux 上 Chrome 起不来，或缺共享库。**  
+先跑 `bash deploy/linux/install.sh`，确认 `google-chrome --version` 可用。无显示器时用 `xvfb-run`，或设置 `SUB2API_HEADLESS=true`。Docker 需要 `--shm-size=1g`，否则 Chrome 容易因 `/dev/shm` 太小崩溃。
+
+**Windows 上提示找不到 Chrome，或脚本无法执行。**  
+先安装 Google Chrome，再运行 `deploy\windows\install.ps1`。如果 PowerShell 拦截脚本，使用 `powershell -ExecutionPolicy Bypass -File ...`。本服务通过 `channel="chrome"` 启动本机 Chrome，不使用 Linux 的 Xvfb。
 
 **`.env` 改了却不生效。**  
 本服务不自动读取 `.env`。导出变量后再启动，或在管理后台 Config 页保存。后台已保存的 sub2api 配置优先于环境变量。

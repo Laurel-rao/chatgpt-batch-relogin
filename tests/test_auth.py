@@ -143,3 +143,68 @@ def test_logout_then_protected_route_401(client):
 def test_legacy_jobs_and_config_paths_are_404(client):
     assert client.get("/jobs").status_code == 404
     assert client.get("/admin/config").status_code == 404
+
+
+def test_fresh_install_requires_setup(monkeypatch, tmp_path):
+    monkeypatch.delenv("ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ADMIN_API_TOKEN", raising=False)
+    monkeypatch.setattr(api, "AUTO_PROBE_ENABLED", False)
+    monkeypatch.setattr(
+        api,
+        "AUTH",
+        AdminAuth(
+            store_path=tmp_path / "admin_auth.json",
+            username="admin",
+            announce=False,
+        ),
+    )
+    with TestClient(api.app) as fresh:
+        session = fresh.get("/api/auth/session")
+        assert session.status_code == 200
+        assert session.json()["setup_required"] is True
+        assert session.json()["authenticated"] is False
+
+        blocked = fresh.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "whatever1"},
+        )
+        assert blocked.status_code == 409
+
+        mismatch = fresh.post(
+            "/api/auth/setup",
+            json={
+                "username": "admin",
+                "password": "setup-pass-1",
+                "confirm_password": "setup-pass-2",
+            },
+        )
+        assert mismatch.status_code == 422
+
+        setup = fresh.post(
+            "/api/auth/setup",
+            json={
+                "username": "admin",
+                "password": "setup-pass-1",
+                "confirm_password": "setup-pass-1",
+            },
+        )
+        assert setup.status_code == 200
+        body = setup.json()
+        assert body["authenticated"] is True
+        assert body["setup_required"] is False
+        assert "c2t_session" in setup.cookies
+        assert fresh.get("/api/jobs").status_code == 200
+
+        again = fresh.post(
+            "/api/auth/setup",
+            json={
+                "username": "admin",
+                "password": "another-pass",
+                "confirm_password": "another-pass",
+            },
+        )
+        assert again.status_code == 409
+
+        stored = (tmp_path / "admin_auth.json").read_text()
+        assert "setup-pass-1" not in stored
+        assert "api_token" in stored

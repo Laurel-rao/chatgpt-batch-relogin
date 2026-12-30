@@ -13,6 +13,7 @@ from oauth_core import (
     identity_model_mapping,
     is_workspace_picker,
     login_block_reason,
+    normalize_account_write_mode,
     parse_callback,
     sanitize_page_url,
     summarize_openai_page,
@@ -38,8 +39,14 @@ class FakeSession:
         self.responses = list(responses)
         self.calls = []
 
-    def request(self, method, url, json=None, timeout=None):
-        self.calls.append({"method": method, "url": url, "json": json, "timeout": timeout})
+    def request(self, method, url, json=None, timeout=None, params=None):
+        self.calls.append({
+            "method": method,
+            "url": url,
+            "json": json,
+            "timeout": timeout,
+            "params": params,
+        })
         return self.responses.pop(0)
 
 
@@ -393,6 +400,115 @@ def test_summarize_openai_page_keeps_visible_copy_without_query_secrets():
     assert "Incorrect code" in info["page_text"]
     assert "Continue" not in info["page_text"]
     assert sanitize_page_url("chrome-error://chromewebdata/") == "chrome-error://chromewebdata/"
+
+
+def test_normalize_account_write_mode_defaults_to_update():
+    assert normalize_account_write_mode(None) == "update"
+    assert normalize_account_write_mode("CREATE") == "create"
+    assert normalize_account_write_mode("replace") == "replace"
+    assert normalize_account_write_mode("unknown") == "update"
+
+
+def test_update_mode_refreshes_existing_account_tokens():
+    client = client_with([
+        FakeResponse(envelope({
+            "id": 42,
+            "name": "user@example.com",
+            "platform": "openai",
+            "type": "oauth",
+            "group_ids": [3],
+            "credentials": {"email": "user@example.com"},
+            "concurrency": 7,
+            "priority": 2,
+        })),
+        FakeResponse(envelope({"items": [], "pages": 1})),
+        FakeResponse(envelope({"id": 42, "name": "user@example.com", "concurrency": 7, "priority": 2})),
+        FakeResponse(envelope([{"id": "gpt-6-sol"}])),
+        FakeResponse(envelope({"id": 42, "name": "user@example.com", "concurrency": 7, "priority": 2})),
+    ])
+    account = client.apply_login_result(
+        {"access_token": "new-at", "refresh_token": "new-rt", "email": "user@example.com"},
+        email="user@example.com",
+        group_id=3,
+        mode="update",
+        preferred_account_id=42,
+    )
+    assert account["id"] == 42
+    assert account["_write_mode"] == "update"
+    methods = [call["method"] for call in client.session.calls]
+    assert methods == ["GET", "GET", "PUT", "GET", "PUT"]
+    assert client.session.calls[2]["json"]["credentials"]["access_token"] == "new-at"
+    assert "concurrency" not in client.session.calls[2]["json"]
+    assert client.session.calls[4]["json"]["credentials"]["model_mapping"] == {
+        "gpt-6-sol": "gpt-6-sol"
+    }
+
+
+def test_update_mode_creates_when_no_existing_account():
+    client = client_with([
+        FakeResponse(envelope({"items": [], "pages": 1})),
+        FakeResponse(envelope({"id": 99, "name": "user@example.com", "concurrency": 10, "priority": 1})),
+        FakeResponse(envelope([{"id": "gpt-6-sol"}])),
+        FakeResponse(envelope({"id": 99, "name": "user@example.com", "concurrency": 10, "priority": 1})),
+    ])
+    account = client.apply_login_result(
+        {"access_token": "at", "email": "user@example.com"},
+        email="user@example.com",
+        group_id=3,
+        mode="update",
+    )
+    assert account["id"] == 99
+    assert account["_write_mode"] == "create"
+    assert client.session.calls[1]["method"] == "POST"
+
+
+def test_replace_mode_creates_then_deletes_old_accounts():
+    client = client_with([
+        FakeResponse(envelope({
+            "items": [{
+                "id": 42,
+                "name": "user@example.com",
+                "platform": "openai",
+                "type": "oauth",
+                "group_ids": [3],
+                "credentials": {"email": "user@example.com"},
+            }],
+            "pages": 1,
+        })),
+        FakeResponse(envelope({"id": 77, "name": "user@example.com", "concurrency": 10, "priority": 1})),
+        FakeResponse(envelope([{"id": "gpt-6-sol"}])),
+        FakeResponse(envelope({"id": 77, "name": "user@example.com"})),
+        FakeResponse(envelope({"message": "Account deleted successfully"})),
+    ])
+    account = client.apply_login_result(
+        {"access_token": "at", "email": "user@example.com"},
+        email="user@example.com",
+        group_id=3,
+        mode="replace",
+    )
+    assert account["id"] == 77
+    assert account["_write_mode"] == "replace"
+    assert account["_replaced_account_ids"] == [42]
+    assert client.session.calls[-1]["method"] == "DELETE"
+    assert client.session.calls[-1]["url"].endswith("/api/v1/admin/accounts/42")
+
+
+def test_create_mode_always_posts_a_new_account():
+    client = client_with([
+        FakeResponse(envelope({"id": 5, "name": "user@example.com", "concurrency": 10, "priority": 1})),
+        FakeResponse(envelope([{"id": "gpt-6-sol"}])),
+        FakeResponse(envelope({"id": 5, "name": "user@example.com"})),
+    ])
+    account = client.apply_login_result(
+        {"access_token": "at", "email": "user@example.com"},
+        email="user@example.com",
+        group_id=3,
+        mode="create",
+        preferred_account_id=42,
+    )
+    assert account["id"] == 5
+    assert account["_write_mode"] == "create"
+    assert client.session.calls[0]["method"] == "POST"
 
 
 def test_network_error_is_wrapped():

@@ -1,0 +1,20 @@
+services:
+  app:
+    build: .
+    image: chatgpt-batch-relogin
+    container_name: chatgpt-batch-relogin
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      SAVED_ACCOUNTS_DIR: /app/data/saved_accounts
+      JOBS_PATH: /app/data/jobs.json
+      LOGIN_LOG_PATH: /app/data/login_logs.jsonl
+      ADMIN_AUTH_PATH: /app/data/admin_auth.json
+      SUB2API_CONFIG_PATH: /app/data/sub2api_config.json
+      NOTIFY_CONFIG_PATH: /app/data/notify_config.json
+    volumes:
+      - ./data:/app/data
+    shm_size: "1gb"
+    restart: unless-stopped

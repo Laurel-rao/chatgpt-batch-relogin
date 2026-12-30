@@ -16,6 +16,13 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 import { api, ApiError } from "@/lib/api"
 import { useI18n } from "@/lib/i18n"
@@ -35,6 +42,7 @@ type Sub2APIConfig = {
   max_concurrent?: number
   account_concurrency?: number
   account_priority?: number
+  account_write_mode?: string
   auto_probe_enabled?: boolean
   auto_probe_min_seconds?: number
   auto_probe_max_seconds?: number
@@ -58,6 +66,7 @@ type Sub2APIForm = {
   max_concurrent: number
   account_concurrency: number
   account_priority: number
+  account_write_mode: "create" | "update" | "replace"
   auto_probe_enabled: boolean
   auto_probe_min_seconds: number
   auto_probe_max_seconds: number
@@ -79,12 +88,17 @@ const EMPTY_FORM: Sub2APIForm = {
   max_concurrent: 3,
   account_concurrency: 10,
   account_priority: 1,
+  account_write_mode: "update",
   auto_probe_enabled: true,
   auto_probe_min_seconds: 180,
   auto_probe_max_seconds: 600,
   auto_relogin_max_retries: 3,
   clear_admin_token: false,
   clear_admin_password: false,
+}
+
+function asWriteMode(value: unknown): "create" | "update" | "replace" {
+  return value === "create" || value === "replace" ? value : "update"
 }
 
 function errorMessage(err: unknown): string {
@@ -137,6 +151,7 @@ export function ConfigSub2APICard() {
         account_priority: Number.isFinite(Number(cfg.account_priority))
           ? Number(cfg.account_priority)
           : 1,
+        account_write_mode: asWriteMode(cfg.account_write_mode),
         auto_probe_enabled: cfg.auto_probe_enabled !== false,
         auto_probe_min_seconds: Number(cfg.auto_probe_min_seconds) || 180,
         auto_probe_max_seconds: Number(cfg.auto_probe_max_seconds) || 600,
@@ -185,6 +200,7 @@ export function ConfigSub2APICard() {
           account_priority: Number.isFinite(Number(cfg.account_priority))
             ? Number(cfg.account_priority)
             : 1,
+          account_write_mode: asWriteMode(cfg.account_write_mode),
           auto_probe_enabled: cfg.auto_probe_enabled !== false,
           auto_probe_min_seconds: Number(cfg.auto_probe_min_seconds) || 180,
           auto_probe_max_seconds: Number(cfg.auto_probe_max_seconds) || 600,
@@ -231,6 +247,7 @@ export function ConfigSub2APICard() {
       max_concurrent: form.max_concurrent,
       account_concurrency: form.account_concurrency,
       account_priority: form.account_priority,
+      account_write_mode: form.account_write_mode,
       auto_probe_enabled: form.auto_probe_enabled,
       auto_probe_min_seconds: form.auto_probe_min_seconds,
       auto_probe_max_seconds: form.auto_probe_max_seconds,
@@ -478,7 +495,7 @@ export function ConfigSub2APICard() {
               onChange={(e) =>
                 setForm((prev) => ({ ...prev, profile_dir: e.target.value }))
               }
-              placeholder="~/.sub2api_profiles"
+              placeholder="data/sub2api_profiles"
               autoComplete="off"
               disabled={loading}
             />
@@ -577,6 +594,31 @@ export function ConfigSub2APICard() {
                 {t("accountPriorityHint")}
               </p>
             </div>
+          </div>
+          <div className="grid min-w-0 gap-1.5">
+            <Label htmlFor="account-write-mode">{t("accountWriteMode")}</Label>
+            <Select
+              value={form.account_write_mode}
+              onValueChange={(value) =>
+                setForm((prev) => ({
+                  ...prev,
+                  account_write_mode: asWriteMode(value),
+                }))
+              }
+              disabled={loading}
+            >
+              <SelectTrigger id="account-write-mode" className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="create">{t("accountWriteCreate")}</SelectItem>
+                <SelectItem value="update">{t("accountWriteUpdate")}</SelectItem>
+                <SelectItem value="replace">{t("accountWriteReplace")}</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              {t("accountWriteModeHint")}
+            </p>
           </div>
         </ConfigSection>
 

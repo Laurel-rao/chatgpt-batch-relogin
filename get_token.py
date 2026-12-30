@@ -15,8 +15,9 @@ Optional environment variables:
     SUB2API_GROUP_NAME        target group name (default: codex)
     SUB2API_REDIRECT_URI      OAuth callback URI (default: http://localhost:1455/auth/callback)
     SUB2API_SELECT_BUSINESS   choose Business/Team workspace (default: true)
-    SUB2API_PROFILE_DIR       base dir for per-run browser profiles (default: ~/.sub2api_profiles)
+    SUB2API_PROFILE_DIR       base dir for per-run browser profiles (default: data/sub2api_profiles)
     SUB2API_HEADLESS          run browser headless (default: false)
+    SUB2API_ACCOUNT_WRITE_MODE  create / update / replace (default: update)
 """
 
 import argparse
@@ -84,6 +85,7 @@ def main():
                 in ("1", "true", "yes", "on"),
                 account_concurrency=int(os.environ.get("SUB2API_ACCOUNT_CONCURRENCY", "10")),
                 account_priority=int(os.environ.get("SUB2API_ACCOUNT_PRIORITY", "1")),
+                account_write_mode=os.environ.get("SUB2API_ACCOUNT_WRITE_MODE", "update"),
             ),
         )
         print("\n" + "=" * 50)

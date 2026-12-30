@@ -8,13 +8,12 @@ COPY frontend/ ./
 RUN pnpm build
 
 # ─── Base image ─────────────────────────────────────────────────────────────
-FROM python:3.11-slim
+FROM python:3.11-slim-bookworm
 
-# ─── System dependencies ─────────────────────────────────────────────────────
-# SeleniumBase's SB manager auto-starts Xvfb on headless Linux when uc=True,
-# so we still need the xvfb + xauth packages. Chrome also needs these libs.
-# chromium-driver is NOT installed here; SeleniumBase downloads its own
-# patched chromedriver via `sbase get chromedriver`.
+ARG TARGETARCH
+
+# Chrome + Xvfb runtime libraries for Debian/Ubuntu Linux containers.
+# Headed Chrome runs through xvfb-run; headless still needs these shared libs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         xvfb \
         xauth \
@@ -22,33 +21,50 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gnupg \
         ca-certificates \
         fonts-liberation \
-        libappindicator3-1 \
+        fonts-noto-color-emoji \
+        fonts-noto-cjk \
         libasound2 \
         libatk-bridge2.0-0 \
         libatk1.0-0 \
+        libatspi2.0-0 \
+        libcairo2 \
         libcups2 \
         libdbus-1-3 \
-        libgdk-pixbuf2.0-0 \
+        libdrm2 \
+        libgbm1 \
+        libglib2.0-0 \
+        libgtk-3-0 \
         libnspr4 \
         libnss3 \
-        libx11-xcb1 \
-        libxcomposite1 \
-        libxdamage1 \
-        libxrandr2 \
-        libgbm1 \
         libpango-1.0-0 \
         libpangocairo-1.0-0 \
-        libgtk-3-0 \
+        libx11-6 \
+        libx11-xcb1 \
+        libxcb1 \
+        libxcomposite1 \
+        libxdamage1 \
+        libxext6 \
+        libxfixes3 \
+        libxkbcommon0 \
+        libxrandr2 \
+        libxshmfence1 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Google Chrome (stable) — SeleniumBase UC Mode requires real Chrome,
-# not Chromium, for its patched chromedriver to work correctly.
-RUN wget -q -O /tmp/chrome.deb \
-        "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends /tmp/chrome.deb \
-    && rm /tmp/chrome.deb \
-    && rm -rf /var/lib/apt/lists/*
+# Google Chrome stable. channel="chrome" requires real Chrome, not Chromium.
+# TARGETARCH is amd64 or arm64 on Linux Docker builds.
+RUN set -eux; \
+    arch="${TARGETARCH:-amd64}"; \
+    case "$arch" in \
+        amd64|arm64) ;; \
+        *) echo "unsupported architecture: $arch" >&2; exit 1 ;; \
+    esac; \
+    wget -q -O /tmp/chrome.deb \
+        "https://dl.google.com/linux/direct/google-chrome-stable_current_${arch}.deb"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends /tmp/chrome.deb; \
+    rm /tmp/chrome.deb; \
+    rm -rf /var/lib/apt/lists/*; \
+    google-chrome --version
 
 # ─── App files ───────────────────────────────────────────────────────────────
 WORKDIR /app
@@ -69,28 +85,28 @@ COPY get_token.py .
 COPY admin_ui/ ./admin_ui/
 COPY --from=frontend /frontend/dist ./frontend/dist/
 
-# ─── Python dependencies + browser drivers ───────────────────────────────────
-# SeleniumBase patched chromedriver (kept for backward compatibility).
-# Patchright Chrome browser (required by the new OAuth flow).
+# Patchright uses the system Google Chrome installed above.
 RUN pip install --no-cache-dir -r requirements.txt \
     && sbase get chromedriver latest \
-    && patchright install chrome
+    && patchright install chrome \
+    && mkdir -p /app/data /app/data/sub2api_profiles \
+    && chmod 700 /app/data
 
-# ─── Expose API port ─────────────────────────────────────────────────────────
 EXPOSE 8000
 
-# ─── Environment ─────────────────────────────────────────────────────────────
-# Cap concurrent browsers to avoid OOM (tune for your server RAM)
 ENV MAX_CONCURRENT_BROWSERS=3
-# Keep finished jobs in memory for 30 minutes
-ENV JOB_TTL_SECONDS=1800
-# Base directory for per-run Patchright browser profiles
-ENV SUB2API_PROFILE_DIR=/tmp/sub2api_profiles
-# Account profiles (credentials + login info + probe results); mount a volume to keep them across containers
+ENV JOB_TTL_SECONDS=604800
 ENV SAVED_ACCOUNTS_DIR=/app/data/saved_accounts
+ENV JOBS_PATH=/app/data/jobs.json
+ENV LOGIN_LOG_PATH=/app/data/login_logs.jsonl
+ENV ADMIN_AUTH_PATH=/app/data/admin_auth.json
+ENV SUB2API_CONFIG_PATH=/app/data/sub2api_config.json
+ENV NOTIFY_CONFIG_PATH=/app/data/notify_config.json
+ENV SUB2API_HEADLESS=false
 
-# ─── Entry point ─────────────────────────────────────────────────────────────
-# Single worker is required: the semaphore lives in-process memory.
-# Scale horizontally (multiple containers) rather than vertically (multiple workers).
-# xvfb-run provides the virtual display that headed Chrome needs inside the container.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"
+
+# Single worker is required: the browser semaphore lives in-process memory.
+# xvfb-run provides the virtual display that headed Chrome needs on Linux.
 CMD ["xvfb-run", "-a", "-s", "-screen 0 1920x1080x24", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

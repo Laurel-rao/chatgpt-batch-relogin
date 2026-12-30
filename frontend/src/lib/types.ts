@@ -2,6 +2,7 @@ export type SessionPayload = {
   authenticated: boolean
   username: string | null
   csrf_token: string | null
+  setup_required?: boolean
 }
 
 export type HealthResponse = {

@@ -1,0 +1,17 @@
+[Unit]
+Description=chatgpt-batch-relogin admin API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/chatgpt-batch-relogin
+EnvironmentFile=-/opt/chatgpt-batch-relogin/.env
+ExecStart=/usr/bin/xvfb-run -a -s "-screen 0 1920x1080x24" /opt/chatgpt-batch-relogin/.venv/bin/uvicorn api:app --host 0.0.0.0 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

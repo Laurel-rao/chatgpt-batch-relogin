@@ -9,8 +9,10 @@ data
 .tmp_sub2api_profiles
 frontend/node_modules
 frontend/dist
+frontend/.git
 admin_ui/.DS_Store
 未命名
 *.log
 .env
 *.env
+deploy

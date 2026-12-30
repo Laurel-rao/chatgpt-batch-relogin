@@ -44,9 +44,11 @@ PUBLIC_API_ROUTES = {
     ("GET", "/api/health"),
     ("HEAD", "/api/health"),
     ("POST", "/api/auth/login"),
+    ("POST", "/api/auth/setup"),
     ("GET", "/api/auth/session"),
     ("HEAD", "/api/auth/session"),
 }
+MIN_SETUP_PASSWORD_LENGTH = 8
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -126,6 +128,14 @@ class AdminAuth:
         self._api_token = ""
 
         stored = self._read_store()
+        stored_username = stored.get("username")
+        if (
+            username is None
+            and not os.environ.get("ADMIN_USERNAME")
+            and isinstance(stored_username, str)
+            and stored_username.strip()
+        ):
+            self.username = stored_username.strip()
         generated_password: Optional[str] = None
         generated_token: Optional[str] = None
         dirty = False
@@ -139,10 +149,9 @@ class AdminAuth:
         elif self._load_password_record(stored):
             pass
         else:
-            generated_password = secrets.token_urlsafe(GENERATED_PASSWORD_BYTES)
-            self._set_password(generated_password)
-            stored["password"] = self._password_record()
-            dirty = True
+            # Fresh installs wait for the first-run setup page instead of
+            # generating a password that only appears in the server log.
+            generated_password = None
 
         env_token = os.environ.get("ADMIN_API_TOKEN") or ""
         if api_token:
@@ -151,7 +160,7 @@ class AdminAuth:
             self._api_token = env_token
         elif isinstance(stored.get("api_token"), str) and stored["api_token"]:
             self._api_token = stored["api_token"]
-        else:
+        elif self._password_hash:
             generated_token = secrets.token_urlsafe(GENERATED_API_TOKEN_BYTES)
             self._api_token = generated_token
             stored["api_token"] = generated_token
@@ -236,7 +245,32 @@ class AdminAuth:
         except OSError:
             pass
 
+    @property
+    def setup_required(self) -> bool:
+        return not self._password_hash
+
+    def complete_setup(self, username: str, password: str) -> None:
+        if not self.setup_required:
+            raise RuntimeError("already initialized")
+        next_username = (username or "").strip() or self.username or "admin"
+        if len(password or "") < MIN_SETUP_PASSWORD_LENGTH:
+            raise ValueError(
+                f"password must be at least {MIN_SETUP_PASSWORD_LENGTH} characters"
+            )
+        self.username = next_username
+        self._set_password(password)
+        stored = self._read_store()
+        stored["username"] = self.username
+        stored["password"] = self._password_record()
+        stored["initialized"] = True
+        if not self._api_token:
+            self._api_token = secrets.token_urlsafe(GENERATED_API_TOKEN_BYTES)
+            stored["api_token"] = self._api_token
+        self._write_store(stored)
+
     def verify_login(self, username: str, password: str) -> bool:
+        if self.setup_required or not self._password_hash:
+            return False
         user_ok = _safe_equals(username or "", self.username)
         candidate = _pbkdf2(password or "", self._password_salt, self._password_iterations)
         password_ok = hmac.compare_digest(candidate, self._password_hash)
@@ -318,11 +352,17 @@ class AdminAuth:
     def session_payload(self, request: Request) -> dict[str, Any]:
         session = self.session_from_request(request)
         if session is None:
-            return {"authenticated": False, "username": None, "csrf_token": None}
+            return {
+                "authenticated": False,
+                "username": None,
+                "csrf_token": None,
+                "setup_required": self.setup_required,
+            }
         return {
             "authenticated": True,
             "username": session.get("username") or self.username,
             "csrf_token": session.get("csrf_token"),
+            "setup_required": False,
         }
 
     def protect(self, request: Request) -> Optional[JSONResponse]:

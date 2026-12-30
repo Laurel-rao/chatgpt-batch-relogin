@@ -1,7 +1,9 @@
-seleniumbase
-patchright
-pyotp
-requests
-fastapi
-uvicorn[standard]
-pyyaml
+# Runtime dependencies for Linux / Docker / local deploy.
+# Versions match the currently verified environment.
+seleniumbase==4.60.5
+patchright==1.66.1
+pyotp==2.12.5
+requests==2.34.2
+fastapi==0.170.4
+uvicorn[standard]==0.58.0
+pyyaml==6.0.5

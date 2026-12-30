@@ -91,14 +91,18 @@ from notify import NotifyStore, default_config_path as _default_notify_config_pa
 from oauth_core import (
     DEFAULT_ACCOUNT_CONCURRENCY,
     DEFAULT_ACCOUNT_PRIORITY,
+    DEFAULT_ACCOUNT_WRITE_MODE,
+    DEFAULT_PROFILE_DIR,
     Sub2APIClient,
     get_chatgpt_token_oauth,
+    normalize_account_write_mode,
+    normalize_profile_dir_setting,
 )
 
 
 # ── Config ────────────────────────────────────────────────────────────────────
 
-JOB_TTL = int(os.environ.get("JOB_TTL_SECONDS", str(60 * 30)))  # keep jobs 30 min
+JOB_TTL = int(os.environ.get("JOB_TTL_SECONDS", str(7 * 24 * 60 * 60)))  # keep jobs 7 days
 
 CLIPROXY_CONFIG_PATH = Path(
     os.environ.get("CLIPROXY_CONFIG_PATH", "/home/pet/cliproxyapi/config.yaml")
@@ -209,12 +213,12 @@ SUB2API_SELECT_BUSINESS = bool(
         in ("1", "true", "yes", "on"),
     )
 )
-SUB2API_PROFILE_DIR = str(
-    _sub2api_setting(
-        "profile_dir",
-        os.environ.get(
-            "SUB2API_PROFILE_DIR", str(Path.home() / ".sub2api_profiles")
-        ),
+SUB2API_PROFILE_DIR = normalize_profile_dir_setting(
+    str(
+        _sub2api_setting(
+            "profile_dir",
+            os.environ.get("SUB2API_PROFILE_DIR", DEFAULT_PROFILE_DIR),
+        )
     )
 )
 SUB2API_HEADLESS = bool(
@@ -252,6 +256,12 @@ SUB2API_ACCOUNT_PRIORITY = _clamp_account_priority(
     _sub2api_setting(
         "account_priority",
         os.environ.get("SUB2API_ACCOUNT_PRIORITY", str(DEFAULT_ACCOUNT_PRIORITY)),
+    )
+)
+SUB2API_ACCOUNT_WRITE_MODE = normalize_account_write_mode(
+    _sub2api_setting(
+        "account_write_mode",
+        os.environ.get("SUB2API_ACCOUNT_WRITE_MODE", DEFAULT_ACCOUNT_WRITE_MODE),
     )
 )
 
@@ -331,6 +341,7 @@ def _current_sub2api_settings() -> dict:
         "max_concurrent": MAX_CONCURRENT,
         "account_concurrency": SUB2API_ACCOUNT_CONCURRENCY,
         "account_priority": SUB2API_ACCOUNT_PRIORITY,
+        "account_write_mode": SUB2API_ACCOUNT_WRITE_MODE,
         "auto_probe_enabled": AUTO_PROBE_ENABLED,
         "auto_probe_min_seconds": AUTO_PROBE_MIN_SECONDS,
         "auto_probe_max_seconds": AUTO_PROBE_MAX_SECONDS,
@@ -365,6 +376,7 @@ def _sub2api_public_config() -> dict:
         "max_concurrent": MAX_CONCURRENT,
         "account_concurrency": SUB2API_ACCOUNT_CONCURRENCY,
         "account_priority": SUB2API_ACCOUNT_PRIORITY,
+        "account_write_mode": SUB2API_ACCOUNT_WRITE_MODE,
         "auto_probe_enabled": AUTO_PROBE_ENABLED,
         "auto_probe_min_seconds": AUTO_PROBE_MIN_SECONDS,
         "auto_probe_max_seconds": AUTO_PROBE_MAX_SECONDS,
@@ -860,6 +872,24 @@ async def _run_login_job(
 
     async with _limiter:
         try:
+            saved_record = SAVED_ACCOUNTS_STORE.get_by_email(email) or {}
+            saved_metadata = (
+                saved_record.get("metadata")
+                if isinstance(saved_record.get("metadata"), dict)
+                else {}
+            )
+            preferred_account_id = (
+                saved_metadata.get("sub2api_account_id")
+                or saved_record.get("sub2api_account_id")
+            )
+            try:
+                preferred_account_id = (
+                    int(preferred_account_id)
+                    if preferred_account_id is not None
+                    else None
+                )
+            except (TypeError, ValueError):
+                preferred_account_id = None
             access_token, metadata = await get_chatgpt_token_oauth(
                 email=email,
                 password=password,
@@ -880,6 +910,8 @@ async def _run_login_job(
                 log=_log,
                 account_concurrency=SUB2API_ACCOUNT_CONCURRENCY,
                 account_priority=SUB2API_ACCOUNT_PRIORITY,
+                account_write_mode=SUB2API_ACCOUNT_WRITE_MODE,
+                preferred_account_id=preferred_account_id,
             )
 
             job.token = access_token
@@ -1097,6 +1129,8 @@ class LoginRequest(BaseModel):
 @api_router.post("/auth/login", tags=["Auth"], summary="Admin login")
 async def auth_login(payload: LoginRequest, response: Response):
     auth = live_auth()
+    if auth.setup_required:
+        raise HTTPException(status_code=409, detail="Setup required")
     if not auth.verify_login(payload.username, payload.password):
         raise HTTPException(status_code=401, detail="Invalid username or password")
     session_token, csrf_token = auth.create_session()
@@ -1105,6 +1139,36 @@ async def auth_login(payload: LoginRequest, response: Response):
         "authenticated": True,
         "username": auth.username,
         "csrf_token": csrf_token,
+        "setup_required": False,
+    }
+
+
+class SetupRequest(BaseModel):
+    username: str = "admin"
+    password: str
+    confirm_password: str
+
+
+@api_router.post("/auth/setup", tags=["Auth"], summary="First-run admin setup")
+async def auth_setup(payload: SetupRequest, response: Response):
+    auth = live_auth()
+    if not auth.setup_required:
+        raise HTTPException(status_code=409, detail="Already initialized")
+    if payload.password != payload.confirm_password:
+        raise HTTPException(status_code=422, detail="Passwords do not match")
+    try:
+        auth.complete_setup(payload.username, payload.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    session_token, csrf_token = auth.create_session()
+    auth.set_session_cookie(response, session_token)
+    return {
+        "authenticated": True,
+        "username": auth.username,
+        "csrf_token": csrf_token,
+        "setup_required": False,
     }
 
 
@@ -1132,9 +1196,8 @@ async def health():
         "pending_jobs": sum(1 for j in _jobs.values() if j.status == JobStatus.PENDING),
         "total_jobs":   len(_jobs),
         "max_concurrent_browsers": MAX_CONCURRENT,
-        "sub2api_configured": bool(
-            SUB2API_ADMIN_TOKEN or (SUB2API_ADMIN_EMAIL and SUB2API_ADMIN_PASSWORD)
-        ),
+        "sub2api_configured": _sub2api_configured(),
+        "setup_required": live_auth().setup_required,
         "sub2api_base": SUB2API_BASE,
     }
 
@@ -1550,6 +1613,7 @@ class Sub2APIConfigUpdate(BaseModel):
     max_concurrent: Optional[int] = None
     account_concurrency: Optional[int] = None
     account_priority: Optional[int] = None
+    account_write_mode: Optional[str] = None
     auto_probe_enabled: Optional[bool] = None
     auto_probe_min_seconds: Optional[int] = None
     auto_probe_max_seconds: Optional[int] = None
@@ -1575,6 +1639,7 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     global SUB2API_GROUP_NAME, SUB2API_REDIRECT_URI, SUB2API_SELECT_BUSINESS
     global SUB2API_PROFILE_DIR, SUB2API_HEADLESS, MAX_CONCURRENT
     global SUB2API_ACCOUNT_CONCURRENCY, SUB2API_ACCOUNT_PRIORITY
+    global SUB2API_ACCOUNT_WRITE_MODE
     global AUTO_PROBE_ENABLED, AUTO_PROBE_MIN_SECONDS, AUTO_PROBE_MAX_SECONDS
     global AUTO_RELOGIN_MAX_RETRIES
 
@@ -1622,6 +1687,16 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
         if patch.account_priority is None
         else _clamp_account_priority(patch.account_priority)
     )
+    if patch.account_write_mode is None:
+        account_write_mode = SUB2API_ACCOUNT_WRITE_MODE
+    else:
+        raw_mode = str(patch.account_write_mode).strip().lower()
+        if raw_mode not in ("create", "update", "replace"):
+            raise HTTPException(
+                status_code=422,
+                detail="account_write_mode must be create, update, or replace",
+            )
+        account_write_mode = raw_mode
     auto_probe_enabled = (
         AUTO_PROBE_ENABLED
         if patch.auto_probe_enabled is None
@@ -1647,7 +1722,7 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     profile_dir = (
         SUB2API_PROFILE_DIR
         if patch.profile_dir is None
-        else patch.profile_dir.strip()
+        else normalize_profile_dir_setting(patch.profile_dir)
     )
 
     admin_token = SUB2API_ADMIN_TOKEN
@@ -1676,6 +1751,7 @@ async def update_sub2api_config(patch: Sub2APIConfigUpdate):
     MAX_CONCURRENT = max_concurrent
     SUB2API_ACCOUNT_CONCURRENCY = account_concurrency
     SUB2API_ACCOUNT_PRIORITY = account_priority
+    SUB2API_ACCOUNT_WRITE_MODE = account_write_mode
     AUTO_PROBE_ENABLED = auto_probe_enabled
     AUTO_PROBE_MIN_SECONDS = auto_probe_min_seconds
     AUTO_PROBE_MAX_SECONDS = auto_probe_max_seconds

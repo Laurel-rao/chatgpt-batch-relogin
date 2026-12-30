@@ -13,11 +13,30 @@ from oauth_core import _attach_callback_interception
 
 def _chrome_available() -> bool:
     mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    windows_candidates = [
+        Path(os.environ.get("PROGRAMFILES", r"C:\Program Files"))
+        / "Google"
+        / "Chrome"
+        / "Application"
+        / "chrome.exe",
+        Path(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
+        / "Google"
+        / "Chrome"
+        / "Application"
+        / "chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", ""))
+        / "Google"
+        / "Chrome"
+        / "Application"
+        / "chrome.exe",
+    ]
     return bool(
         mac_chrome.exists()
+        or any(path.is_file() for path in windows_candidates if str(path).strip())
         or shutil.which("google-chrome")
         or shutil.which("google-chrome-stable")
         or shutil.which("chrome")
+        or shutil.which("chrome.exe")
         or shutil.which("chromium")
     )
 

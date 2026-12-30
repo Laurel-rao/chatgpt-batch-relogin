@@ -8,7 +8,8 @@ Flow:
      handle optional TOTP and optional Business/Team workspace selection.
   3) Capture the localhost callback URL (?code=...&state=...).
   4) Exchange code + state + session_id for the OpenAI token info.
-  5) Create the OpenAI OAuth account in sub2api bound to the target group.
+  5) Write the OpenAI OAuth result into sub2api: update the existing account,
+     create a new one, or create a new one and delete the old match.
   6) Return (access_token, metadata).
 
 Runtime dependencies:
@@ -27,6 +28,9 @@ Notes on the sub2api API (verified against the backend source):
   * Creating the account is a separate step: ``POST /api/v1/admin/accounts``
     with platform=openai, type=oauth, credentials built from the token info and
     ``group_ids`` set to the target group.
+  * Existing accounts can be listed with ``GET /api/v1/admin/accounts``,
+    updated with ``PUT /api/v1/admin/accounts/{id}``, and removed with
+    ``DELETE /api/v1/admin/accounts/{id}``.
 """
 
 from __future__ import annotations
@@ -50,6 +54,15 @@ DEFAULT_ACCOUNT_CONCURRENCY = 10
 DEFAULT_ACCOUNT_PRIORITY = 1
 DEFAULT_ACCOUNT_RATE_MULTIPLIER = 1
 DEFAULT_ACCOUNT_LOAD_FACTOR = 10
+DEFAULT_PROFILE_DIR = str(Path("data") / "sub2api_profiles")
+ACCOUNT_WRITE_MODES = ("create", "update", "replace")
+DEFAULT_ACCOUNT_WRITE_MODE = "update"
+_LEGACY_PROFILE_DIR_NAMES = {".sub2api_profiles", ".tmp_sub2api_profiles"}
+_LEGACY_PROFILE_DIR_VALUES = {
+    "~/.sub2api_profiles",
+    "/tmp/sub2api_profiles",
+    ".tmp_sub2api_profiles",
+}
 
 import pyotp
 import requests
@@ -59,6 +72,73 @@ LoginLogFn = Callable[..., None]
 _login_log_cb: ContextVar[Optional[LoginLogFn]] = ContextVar(
     "login_log_cb", default=None
 )
+
+
+def _profile_dir_text(raw: Optional[str]) -> str:
+    return (raw or "").strip()
+
+
+def is_legacy_profile_dir(raw: Optional[str]) -> bool:
+    """True for empty values and old machine-specific Chrome profile defaults."""
+    text = _profile_dir_text(raw).replace("\\", "/").rstrip("/")
+    if not text:
+        return True
+    if text in _LEGACY_PROFILE_DIR_VALUES:
+        return True
+    return Path(text).name in _LEGACY_PROFILE_DIR_NAMES
+
+
+def foreign_absolute_profile_dir(raw: Optional[str]) -> bool:
+    """True when the saved path belongs to another OS family."""
+    text = _profile_dir_text(raw)
+    if not text:
+        return False
+    if os.name == "nt":
+        return text.startswith("/") or text.startswith("~")
+    return len(text) >= 2 and text[1] == ":"
+
+
+def normalize_profile_dir_setting(raw: Optional[str]) -> str:
+    """Keep a portable setting string; fall back when the saved path cannot travel."""
+    text = _profile_dir_text(raw)
+    if not text or is_legacy_profile_dir(text) or foreign_absolute_profile_dir(text):
+        return DEFAULT_PROFILE_DIR
+    return text
+
+
+def normalize_account_write_mode(value: Any) -> str:
+    """Return create / update / replace. Unknown values fall back to update."""
+    text = str(value or "").strip().lower().replace("-", "_")
+    aliases = {
+        "create": "create",
+        "new": "create",
+        "1": "create",
+        "update": "update",
+        "2": "update",
+        "replace": "replace",
+        "recreate": "replace",
+        "create_and_delete": "replace",
+        "3": "replace",
+    }
+    return aliases.get(text, DEFAULT_ACCOUNT_WRITE_MODE)
+
+
+def resolve_profile_dir(
+    raw: Optional[str] = None, *, base: Optional[Path] = None
+) -> Path:
+    """Resolve the Chrome profile root for the current machine and create it."""
+    setting = normalize_profile_dir_setting(raw)
+    root = base or Path.cwd()
+    path = Path(setting).expanduser()
+    if not path.is_absolute():
+        path = root / path
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    except OSError:
+        fallback = root / DEFAULT_PROFILE_DIR
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
 
 def emit_login_log(
@@ -152,12 +232,25 @@ class Sub2APIClient:
             return payload.strip()
         return ""
 
-    def _request(self, method: str, path: str, json_body: Any = None, timeout: float = 20) -> Any:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        json_body: Any = None,
+        timeout: float = 20,
+        params: Optional[dict] = None,
+        allow_404: bool = False,
+    ) -> Any:
         url = f"{self.base}{path}"
         try:
-            resp = self.session.request(method, url, json=json_body, timeout=timeout)
+            resp = self.session.request(
+                method, url, json=json_body, timeout=timeout, params=params
+            )
         except requests.RequestException as exc:
             raise Sub2APIError(f"sub2api request failed ({method} {path}): {exc}") from exc
+
+        if allow_404 and resp.status_code == 404:
+            return None
 
         try:
             payload = resp.json()
@@ -316,6 +409,218 @@ class Sub2APIClient:
         if not isinstance(data, dict):
             raise Sub2APIError(f"unexpected account update response: {data!r}")
         return data
+
+    def get_account(self, account_id: int) -> Optional[dict]:
+        """Return one account, or None when sub2api reports 404."""
+        data = self._request(
+            "GET",
+            f"/api/v1/admin/accounts/{int(account_id)}",
+            timeout=20,
+            allow_404=True,
+        )
+        return data if isinstance(data, dict) else None
+
+    def delete_account(self, account_id: int) -> None:
+        """Delete one sub2api account."""
+        self._request(
+            "DELETE",
+            f"/api/v1/admin/accounts/{int(account_id)}",
+            timeout=20,
+        )
+
+    def list_accounts(
+        self,
+        *,
+        search: str = "",
+        group_id: Optional[int] = None,
+        page: int = 1,
+        page_size: int = 100,
+    ) -> tuple[list[dict], int]:
+        """Return one page of OpenAI OAuth accounts and the total page count."""
+        params: dict[str, Any] = {
+            "page": int(page),
+            "page_size": int(page_size),
+            "platform": "openai",
+            "type": "oauth",
+        }
+        if search:
+            params["search"] = search
+        if group_id is not None:
+            params["group"] = int(group_id)
+        data = self._request(
+            "GET",
+            "/api/v1/admin/accounts",
+            timeout=30,
+            params=params,
+        )
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)], 1
+        if not isinstance(data, dict):
+            raise Sub2APIError(f"unexpected accounts list response: {data!r}")
+        items = data.get("items") or data.get("list") or data.get("accounts") or []
+        if not isinstance(items, list):
+            items = []
+        try:
+            pages = int(data.get("pages") or 1)
+        except (TypeError, ValueError):
+            pages = 1
+        return [item for item in items if isinstance(item, dict)], max(1, pages)
+
+    @staticmethod
+    def _account_email(account: dict) -> str:
+        credentials = account.get("credentials")
+        if isinstance(credentials, dict):
+            email = str(credentials.get("email") or "").strip().lower()
+            if email:
+                return email
+        return str(account.get("name") or "").strip().lower()
+
+    @staticmethod
+    def _account_in_group(account: dict, group_id: Optional[int]) -> bool:
+        if group_id is None:
+            return True
+        group_ids = account.get("group_ids")
+        if isinstance(group_ids, list) and group_ids:
+            parsed_ids = set()
+            for item in group_ids:
+                try:
+                    parsed_ids.add(int(item))
+                except (TypeError, ValueError):
+                    continue
+            return int(group_id) in parsed_ids
+        groups = account.get("groups")
+        if isinstance(groups, list):
+            for group in groups:
+                if isinstance(group, dict) and group.get("id") is not None:
+                    if int(group["id"]) == int(group_id):
+                        return True
+                elif group == group_id or str(group) == str(group_id):
+                    return True
+        return not group_ids and not groups
+
+    def find_accounts_for_email(
+        self,
+        email: str,
+        *,
+        group_id: Optional[int] = None,
+        preferred_id: Optional[int] = None,
+    ) -> list[dict]:
+        """Find existing OpenAI OAuth accounts for this email in the target group."""
+        wanted = (email or "").strip().lower()
+        matches: list[dict] = []
+        seen: set[int] = set()
+
+        if preferred_id is not None:
+            try:
+                preferred = self.get_account(int(preferred_id))
+            except Sub2APIError:
+                preferred = None
+            if (
+                isinstance(preferred, dict)
+                and preferred.get("id") is not None
+                and str(preferred.get("platform") or "openai") == "openai"
+            ):
+                matches.append(preferred)
+                seen.add(int(preferred["id"]))
+
+        if not wanted:
+            return matches
+
+        page = 1
+        while True:
+            items, pages = self.list_accounts(
+                search=wanted, group_id=group_id, page=page, page_size=100
+            )
+            for item in items:
+                account_id = item.get("id")
+                if account_id is None:
+                    continue
+                numeric_id = int(account_id)
+                if numeric_id in seen:
+                    continue
+                if self._account_email(item) != wanted:
+                    continue
+                if not self._account_in_group(item, group_id):
+                    continue
+                matches.append(item)
+                seen.add(numeric_id)
+            if page >= pages:
+                break
+            page += 1
+        return matches
+
+    def refresh_account_credentials(self, account_id: int, token_info: dict) -> dict:
+        """Write new OAuth tokens onto an existing account and refresh model_mapping."""
+        credentials = build_account_credentials(token_info)
+        updated = self.update_account(int(account_id), {"credentials": credentials})
+        try:
+            mapping = identity_model_mapping(self.list_account_models(int(account_id)))
+        except Sub2APIError:
+            updated["credentials"] = {
+                **(updated.get("credentials") if isinstance(updated.get("credentials"), dict) else {}),
+                **credentials,
+            }
+            return updated
+        if mapping:
+            updated = self.update_account(
+                int(account_id),
+                {"credentials": {"model_mapping": mapping}},
+            )
+            credentials = {**credentials, "model_mapping": mapping}
+        updated["credentials"] = {
+            **(updated.get("credentials") if isinstance(updated.get("credentials"), dict) else {}),
+            **credentials,
+        }
+        return updated
+
+    def apply_login_result(
+        self,
+        token_info: dict,
+        *,
+        email: str,
+        group_id: Optional[int] = None,
+        mode: str = DEFAULT_ACCOUNT_WRITE_MODE,
+        preferred_account_id: Optional[int] = None,
+        concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
+        priority: int = DEFAULT_ACCOUNT_PRIORITY,
+    ) -> dict:
+        """Create, update, or replace the sub2api account after a successful login."""
+        write_mode = normalize_account_write_mode(mode)
+        existing: list[dict] = []
+        if write_mode in ("update", "replace"):
+            existing = self.find_accounts_for_email(
+                email,
+                group_id=group_id,
+                preferred_id=preferred_account_id,
+            )
+
+        if write_mode == "update" and existing:
+            account = self.refresh_account_credentials(int(existing[0]["id"]), token_info)
+            account["_write_mode"] = "update"
+            account["_replaced_account_ids"] = []
+            return account
+
+        account = self.create_account(
+            token_info,
+            group_id=group_id,
+            email=email,
+            concurrency=concurrency,
+            priority=priority,
+        )
+        replaced: list[int] = []
+        if write_mode == "replace":
+            new_id = account.get("id")
+            for old in existing:
+                old_id = old.get("id")
+                if old_id is None:
+                    continue
+                if new_id is not None and int(old_id) == int(new_id):
+                    continue
+                self.delete_account(int(old_id))
+                replaced.append(int(old_id))
+        account["_write_mode"] = "replace" if write_mode == "replace" else "create"
+        account["_replaced_account_ids"] = replaced
+        return account
 
     def create_account(
         self,
@@ -1160,6 +1465,8 @@ async def run_sub2api_oauth(
     log: Optional[LoginLogFn] = None,
     account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
     account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
+    account_write_mode: str = DEFAULT_ACCOUNT_WRITE_MODE,
+    preferred_account_id: Optional[int] = None,
 ) -> tuple[str, dict]:
     """
     Run the full sub2api OAuth flow and return (access_token, metadata).
@@ -1187,6 +1494,8 @@ async def run_sub2api_oauth(
             headless=headless,
             account_concurrency=account_concurrency,
             account_priority=account_priority,
+            account_write_mode=account_write_mode,
+            preferred_account_id=preferred_account_id,
         )
     finally:
         _login_log_cb.reset(token)
@@ -1205,6 +1514,8 @@ async def _run_sub2api_oauth_logged(
     headless: bool = False,
     account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
     account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
+    account_write_mode: str = DEFAULT_ACCOUNT_WRITE_MODE,
+    preferred_account_id: Optional[int] = None,
 ) -> tuple[str, dict]:
     # Step 1: generate authorization URL (auth_url + session_id)
     emit_login_log("auth_url", "Requesting OpenAI OAuth URL from sub2api")
@@ -1222,8 +1533,7 @@ async def _run_sub2api_oauth_logged(
     if expected_state:
         print(f"[*] expected state: {expected_state}")
 
-    profile_root = Path(profile_dir or str(Path.home() / ".sub2api_profiles"))
-    profile_root.mkdir(parents=True, exist_ok=True)
+    profile_root = resolve_profile_dir(profile_dir)
     user_data_dir = tempfile.mkdtemp(prefix="run-", dir=str(profile_root))
 
     browser_args = [
@@ -1311,23 +1621,37 @@ async def _run_sub2api_oauth_logged(
                     redirect_uri,
                 )
 
-                # Step 4: create the account in sub2api bound to the group
-                emit_login_log("create_account", "Creating OpenAI OAuth account in sub2api")
-                account = await asyncio.to_thread(
-                    client.create_account,
-                    token_info,
-                    group_id,
-                    email,
-                    None,
-                    account_concurrency,
-                    account_priority,
-                )
+                # Step 4: write the login result into sub2api
+                write_mode = normalize_account_write_mode(account_write_mode)
                 emit_login_log(
                     "create_account",
-                    f"sub2api account created: id={account.get('id')}",
+                    f"Writing OpenAI OAuth account to sub2api ({write_mode})",
+                )
+                account = await asyncio.to_thread(
+                    client.apply_login_result,
+                    token_info,
+                    email=email,
+                    group_id=group_id,
+                    mode=write_mode,
+                    preferred_account_id=preferred_account_id,
+                    concurrency=account_concurrency,
+                    priority=account_priority,
+                )
+                replaced_ids = account.get("_replaced_account_ids") or []
+                emit_login_log(
+                    "create_account",
+                    (
+                        f"sub2api account {account.get('_write_mode')}: "
+                        f"id={account.get('id')}"
+                        + (
+                            f", deleted old ids={replaced_ids}"
+                            if replaced_ids
+                            else ""
+                        )
+                    ),
                     console=(
-                        f"[*] sub2api account created: id={account.get('id')} "
-                        f"name={account.get('name')!r}"
+                        f"[*] sub2api account {account.get('_write_mode')}: "
+                        f"id={account.get('id')} name={account.get('name')!r}"
                     ),
                 )
 
@@ -1383,6 +1707,8 @@ async def get_chatgpt_token_oauth(
     log: Optional[LoginLogFn] = None,
     account_concurrency: int = DEFAULT_ACCOUNT_CONCURRENCY,
     account_priority: int = DEFAULT_ACCOUNT_PRIORITY,
+    account_write_mode: str = DEFAULT_ACCOUNT_WRITE_MODE,
+    preferred_account_id: Optional[int] = None,
 ) -> tuple[str, dict]:
     """
     Convenience wrapper that creates the Sub2APIClient, resolves the group,
@@ -1415,6 +1741,8 @@ async def get_chatgpt_token_oauth(
         log=log,
         account_concurrency=account_concurrency,
         account_priority=account_priority,
+        account_write_mode=account_write_mode,
+        preferred_account_id=preferred_account_id,
     )
     if isinstance(metadata, dict):
         metadata.setdefault("sub2api_group_name", sub2api_group_name)

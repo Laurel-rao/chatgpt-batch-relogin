@@ -21,8 +21,14 @@ import type { SessionPayload } from "@/lib/types"
 type AuthContextValue = {
   ready: boolean
   authenticated: boolean
+  setupRequired: boolean
   username: string
   login: (username: string, password: string) => Promise<void>
+  completeSetup: (
+    username: string,
+    password: string,
+    confirmPassword: string
+  ) => Promise<void>
   logout: () => Promise<void>
   refreshSession: () => Promise<boolean>
 }
@@ -42,6 +48,7 @@ function applySession(data: SessionPayload | null | undefined): {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [ready, setReady] = useState(false)
   const [authenticated, setAuthenticated] = useState(false)
+  const [setupRequired, setSetupRequired] = useState(false)
   const [username, setUsername] = useState("")
 
   const clearSession = useCallback(() => {
@@ -65,9 +72,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const next = applySession(data)
       setAuthenticated(next.authenticated)
       setUsername(next.username)
+      setSetupRequired(data.setup_required === true && next.authenticated !== true)
       return next.authenticated
     } catch {
       clearSession()
+      setSetupRequired(false)
       return false
     }
   }, [clearSession])
@@ -106,6 +115,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
       }
       setAuthenticated(true)
+      setSetupRequired(false)
+      setUsername(next.username || nextUsername)
+    },
+    []
+  )
+
+  const completeSetup = useCallback(
+    async (nextUsername: string, password: string, confirmPassword: string) => {
+      const res = await apiFetch("/auth/setup", {
+        method: "POST",
+        body: JSON.stringify({
+          username: nextUsername,
+          password,
+          confirm_password: confirmPassword,
+        }),
+      })
+      if (!res.ok) {
+        const detail = await readErrorDetail(res)
+        throw new ApiError(res.status, detail || "Setup failed.")
+      }
+      const data = (await res.json().catch(() => ({}))) as SessionPayload
+      const next = applySession({
+        authenticated: true,
+        username: data.username || nextUsername,
+        csrf_token: data.csrf_token,
+      })
+      setAuthenticated(true)
+      setSetupRequired(false)
       setUsername(next.username || nextUsername)
     },
     []
@@ -138,12 +175,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     () => ({
       ready,
       authenticated,
+      setupRequired,
       username,
       login,
+      completeSetup,
       logout,
       refreshSession,
     }),
-    [ready, authenticated, username, login, logout, refreshSession]
+    [
+      ready,
+      authenticated,
+      setupRequired,
+      username,
+      login,
+      completeSetup,
+      logout,
+      refreshSession,
+    ]
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
