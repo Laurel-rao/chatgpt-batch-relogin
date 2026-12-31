@@ -549,24 +549,72 @@ class Sub2APIClient:
             page += 1
         return matches
 
+    def account_model_mapping(self, account: Optional[dict]) -> dict[str, str]:
+        """Return a normalized ``credentials.model_mapping`` from an account payload."""
+        if not isinstance(account, dict):
+            return {}
+        credentials = account.get("credentials")
+        mapping = credentials.get("model_mapping") if isinstance(credentials, dict) else None
+        return normalize_model_mapping(mapping)
+
+    def resolve_model_mapping(
+        self,
+        *,
+        account_id: Optional[int] = None,
+        email: str = "",
+        group_id: Optional[int] = None,
+    ) -> dict[str, str]:
+        """Find an identity model mapping from a live sub2api account or its /models catalog."""
+        candidates: list[dict] = []
+        seen: set[int] = set()
+
+        def _add(account: Optional[dict]) -> None:
+            if not isinstance(account, dict) or account.get("id") is None:
+                return
+            numeric_id = int(account["id"])
+            if numeric_id in seen:
+                return
+            seen.add(numeric_id)
+            candidates.append(account)
+
+        if account_id is not None:
+            try:
+                _add(self.get_account(int(account_id)))
+            except (Sub2APIError, TypeError, ValueError):
+                pass
+        if (email or "").strip():
+            try:
+                for account in self.find_accounts_for_email(
+                    email,
+                    group_id=group_id,
+                    preferred_id=account_id,
+                ):
+                    _add(account)
+            except Sub2APIError:
+                pass
+
+        for account in candidates:
+            mapping = self.account_model_mapping(account)
+            if mapping:
+                return mapping
+            try:
+                mapping = identity_model_mapping(self.list_account_models(int(account["id"])))
+            except (Sub2APIError, TypeError, ValueError, KeyError):
+                mapping = {}
+            if mapping:
+                return mapping
+        return {}
+
     def refresh_account_credentials(self, account_id: int, token_info: dict) -> dict:
         """Write new OAuth tokens onto an existing account and refresh model_mapping."""
         credentials = build_account_credentials(token_info)
-        updated = self.update_account(int(account_id), {"credentials": credentials})
         try:
             mapping = identity_model_mapping(self.list_account_models(int(account_id)))
         except Sub2APIError:
-            updated["credentials"] = {
-                **(updated.get("credentials") if isinstance(updated.get("credentials"), dict) else {}),
-                **credentials,
-            }
-            return updated
+            mapping = {}
         if mapping:
-            updated = self.update_account(
-                int(account_id),
-                {"credentials": {"model_mapping": mapping}},
-            )
             credentials = {**credentials, "model_mapping": mapping}
+        updated = self.update_account(int(account_id), {"credentials": credentials})
         updated["credentials"] = {
             **(updated.get("credentials") if isinstance(updated.get("credentials"), dict) else {}),
             **credentials,
@@ -674,17 +722,21 @@ class Sub2APIClient:
             return data
         if not mapping:
             return data
+        credentials = {**credentials, "model_mapping": mapping}
         updated = self.update_account(
             int(account_id),
             {
-                "credentials": {"model_mapping": mapping},
+                "credentials": credentials,
                 "concurrency": int(concurrency),
                 "priority": int(priority),
                 "rate_multiplier": DEFAULT_ACCOUNT_RATE_MULTIPLIER,
                 "load_factor": DEFAULT_ACCOUNT_LOAD_FACTOR,
             },
         )
-        updated["credentials"] = {**credentials, "model_mapping": mapping}
+        updated["credentials"] = {
+            **(updated.get("credentials") if isinstance(updated.get("credentials"), dict) else {}),
+            **credentials,
+        }
         return updated
 
 
@@ -723,14 +775,23 @@ def build_account_credentials(token_info: dict) -> dict[str, Any]:
         if value:
             creds[key] = value
 
-    mapping = token_info.get("model_mapping")
-    if isinstance(mapping, dict) and mapping:
-        creds["model_mapping"] = {
-            str(source): str(target)
-            for source, target in mapping.items()
-            if str(source).strip() and str(target).strip()
-        }
+    mapping = normalize_model_mapping(token_info.get("model_mapping"))
+    if mapping:
+        creds["model_mapping"] = mapping
     return creds
+
+
+def normalize_model_mapping(mapping: Any) -> dict[str, str]:
+    """Keep non-empty ``{source: target}`` model mapping entries."""
+    if not isinstance(mapping, dict):
+        return {}
+    normalized: dict[str, str] = {}
+    for source, target in mapping.items():
+        source_id = str(source).strip()
+        target_id = str(target).strip()
+        if source_id and target_id:
+            normalized[source_id] = target_id
+    return normalized
 
 
 def identity_model_mapping(models: Any) -> dict[str, str]:
@@ -1663,6 +1724,16 @@ async def _run_sub2api_oauth_logged(
                 model_mapping = None
                 if isinstance(returned_credentials, dict):
                     model_mapping = returned_credentials.get("model_mapping")
+                if not isinstance(model_mapping, dict) or not model_mapping:
+                    try:
+                        model_mapping = await asyncio.to_thread(
+                            client.resolve_model_mapping,
+                            account_id=account.get("id"),
+                            email=email,
+                            group_id=group_id,
+                        )
+                    except Exception:
+                        model_mapping = None
                 metadata.update({
                     "email": token_info.get("email") or email,
                     "sub2api_account_id": account.get("id"),

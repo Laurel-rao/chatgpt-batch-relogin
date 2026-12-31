@@ -108,6 +108,7 @@ def fake_oauth(monkeypatch):
             "sub2api_account_priority": 2,
             "sub2api_account_auto_pause_on_expired": True,
             "plan_type": "plus",
+            "model_mapping": {"gpt-6-sol": "gpt-6-sol"},
         }
 
     monkeypatch.setattr(api, "get_chatgpt_token_oauth", _fake)
@@ -307,6 +308,7 @@ def test_successful_job_is_saved_and_exportable(client, fake_oauth):
     assert credentials["expires_at"] == "2023-11-14T22:13:20Z"
     assert credentials["plan_type"] == "plus"
     assert credentials["chatgpt_account_id"] == "acct-1"
+    assert credentials["model_mapping"] == {"gpt-6-sol": "gpt-6-sol"}
     assert "exported_at" in export
 
     saved_creds = client.get(f"/api/admin/saved-accounts/{saved_id}/credentials").json()
@@ -325,6 +327,68 @@ def test_missing_saved_account_returns_404(client):
     assert client.delete("/api/admin/saved-accounts/nope").status_code == 404
     assert client.get("/api/admin/saved-accounts/nope/credentials").status_code == 404
     assert client.post("/api/admin/saved-accounts/nope/probe").status_code == 404
+    assert client.post("/api/admin/saved-accounts/nope/write").status_code == 404
+
+
+def test_export_rebuilds_missing_model_mapping(client, fake_oauth, monkeypatch):
+    response = client.post("/api/token", json={"credentials": "user@example.com|pw"})
+    job = wait_job(client, response.json()["poll_url"])
+    saved_id = job["saved_id"]
+    record = api.SAVED_ACCOUNTS_STORE.get(saved_id)
+    record["metadata"].pop("model_mapping", None)
+    api.SAVED_ACCOUNTS_STORE._write(record)
+
+    class FakeClient:
+        def resolve_model_mapping(self, **kwargs):
+            return {"gpt-6-sol": "gpt-6-sol", "gpt-6-luna": "gpt-6-luna"}
+
+    monkeypatch.setattr(api, "_sub2api_client", lambda: FakeClient())
+    export = client.get(f"/api/admin/saved-accounts/{saved_id}/export").json()
+    assert export["accounts"][0]["credentials"]["model_mapping"] == {
+        "gpt-6-sol": "gpt-6-sol",
+        "gpt-6-luna": "gpt-6-luna",
+    }
+    saved = api.SAVED_ACCOUNTS_STORE.get(saved_id)
+    assert saved["metadata"]["model_mapping"]["gpt-6-luna"] == "gpt-6-luna"
+
+
+def test_write_saved_account_pushes_tokens_and_models(client, fake_oauth, monkeypatch):
+    response = client.post("/api/token", json={"credentials": "user@example.com|pw"})
+    job = wait_job(client, response.json()["poll_url"])
+    saved_id = job["saved_id"]
+    calls = []
+
+    class FakeClient:
+        def get_group_id(self, name):
+            calls.append(("group", name))
+            return 3
+
+        def apply_login_result(self, token_info, **kwargs):
+            calls.append(("write", token_info.get("access_token"), kwargs.get("mode")))
+            assert token_info["model_mapping"] == {"gpt-6-sol": "gpt-6-sol"}
+            return {
+                "id": 88,
+                "name": "user@example.com",
+                "credentials": {"model_mapping": token_info["model_mapping"]},
+                "concurrency": 10,
+                "priority": 1,
+                "_write_mode": "update",
+                "_replaced_account_ids": [],
+            }
+
+        def resolve_model_mapping(self, **kwargs):
+            return {"gpt-6-sol": "gpt-6-sol"}
+
+    monkeypatch.setattr(api, "_sub2api_client", lambda: FakeClient())
+    written = client.post(f"/api/admin/saved-accounts/{saved_id}/write")
+    assert written.status_code == 200
+    body = written.json()
+    assert body["sub2api_account_id"] == 88
+    assert body["model_count"] == 1
+    assert body["write_mode"] == "update"
+    assert "access_token" not in json.dumps(body)
+    listing = client.get("/api/admin/saved-accounts").json()["accounts"][0]
+    assert listing["sub2api_account_id"] == 88
 
 
 def test_failed_login_still_saves_original_credentials(client, monkeypatch):
@@ -861,12 +925,19 @@ def test_auto_probe_skips_banned_and_exhausted_accounts(client, fake_oauth, monk
         "OpenAI account has been deleted or deactivated",
     )
     api.SAVED_ACCOUNTS_STORE.set_next_probe_at(saved_id, time.time() - 1)
-    monkeypatch.setattr(api, "probe_access_token", _dead_probe)
+    probe_calls = []
+
+    def counting_probe(*args, **kwargs):
+        probe_calls.append(1)
+        return _dead_probe(*args, **kwargs)
+
+    monkeypatch.setattr(api, "probe_access_token", counting_probe)
     before = len(fake_oauth)
 
     client.portal.call(api._auto_probe_due_accounts)
 
     assert len(fake_oauth) == before
+    assert probe_calls == []
     listing = client.get("/api/admin/saved-accounts").json()["accounts"]
     assert listing[0]["login_banned"] is True
     assert listing[0]["auto_relogin_blocked"] == "banned"

@@ -261,6 +261,21 @@ export function JobsPage() {
     }
   }
 
+  async function writeSavedAccount(savedId: string) {
+    try {
+      const res = await api<{ write_mode?: string; model_count?: number }>(
+        "POST",
+        `/api/admin/saved-accounts/${encodeURIComponent(savedId)}/write`,
+        {},
+      )
+      toast.success(
+        `Wrote ${res.write_mode || "update"} · models ${res.model_count ?? 0}`,
+      )
+    } catch (err) {
+      toast.error(`Error: ${errorMessage(err)}`)
+    }
+  }
+
   async function deleteJob(jobId: string) {
     try {
       await api("DELETE", `/api/job/${jobId}`)
@@ -413,6 +428,13 @@ export function JobsPage() {
                                 }
                               >
                                 {t("exportJson")}
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                onClick={() => void writeSavedAccount(savedId)}
+                              >
+                                {t("writeToSub2api")}
                               </Button>
                             </>
                           ) : null}

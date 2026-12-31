@@ -21,7 +21,7 @@
 - **补齐 sub2api 账号参数**：创建账号时写入并发、优先级、负载因子和计费倍率。随后读取该账号的 `/models`，把模型列表写成 `model_mapping` 再更新回去。并发和优先级可在管理后台配置，默认分别为 `10` 和 `1`。
 - **单条与批量任务**：`POST /api/token`、`POST /api/token/batch`。凭证支持 `email----password----2fa`、`email|password|2fa`，以及带 `账号 / 密码 / 密钥` 标签的行；2FA 可选。批量提交会跳过标题、备注等非账号行。
 - **管理后台**：`/admin` 需登录。可配置 sub2api、添加账号、管理已保存账号、查看任务和登录日志。界面支持中英文，以及浅色 / 深色 / 跟随系统。
-- **账号档案**：按邮箱保存原始凭证、最近一次登录结果和探活状态。列表接口不返回密码、TOTP 密钥或 token。可复制原始凭证，也可导出 sub2api 格式 JSON：`{exported_at, proxies, accounts}`。
+- **账号档案**：按邮箱保存原始凭证、最近一次登录结果和探活状态。列表接口不返回密码、TOTP 密钥或 token。可复制原始凭证，也可导出 sub2api 格式 JSON：`{exported_at, proxies, accounts}`。导出和一键写入都会带上 `model_mapping`；旧档案如果缺模型列表，会从 sub2api 账号或 `/models` 补齐。
 - **存活探测**：用已保存的 access token 请求 `https://chatgpt.com/backend-api/me`，结果记为 `alive` / `dead` / `error`。
 - **后台自动探活与自动重登**：默认开启。探活间隔在配置的最小 / 最大秒数之间随机。token 失效或缺失时，用已保存凭证重新走一遍 sub2api OAuth 建号。封号、需要邮箱验证码、重试次数用尽、没有密码、或该账号已有登录任务时，不再自动重登。
 - **登录日志**：可看全局日志，也可只看某个账号。失败时保存 OpenAI 页面标题、路径、可见文本和截图。日志接口不返回密码、密钥、token 或 OAuth 查询串。

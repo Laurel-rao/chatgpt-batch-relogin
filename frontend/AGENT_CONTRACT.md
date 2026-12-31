@@ -22,6 +22,8 @@ Prefix every call with `/api`. Do not send `save_to_proxy` from the UI.
 - `GET /api/admin/saved-accounts`
 - `GET /api/admin/saved-accounts/{id}/credentials`
 - `GET /api/admin/saved-accounts/{id}/export`
+- `POST /api/admin/saved-accounts/{id}/write`
+- `POST /api/admin/saved-accounts/write-all`
 - `POST /api/admin/saved-accounts/{id}/probe`
 - `POST /api/admin/saved-accounts/probe-all`
 - `DELETE /api/admin/saved-accounts/{id}`

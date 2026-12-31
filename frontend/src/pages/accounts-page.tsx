@@ -72,6 +72,19 @@ type ProbeAllResponse = {
   }>
 }
 
+type WriteResponse = {
+  write_mode?: string
+  sub2api_account_id?: string | number
+  model_count?: number
+  error?: string
+}
+
+type WriteAllResponse = {
+  count?: number
+  written?: number
+  results?: WriteResponse[]
+}
+
 type CredentialsResponse = {
   email?: string
   password?: string
@@ -246,6 +259,7 @@ export function AccountsPage() {
   const [loadError, setLoadError] = useState("")
   const [probingId, setProbingId] = useState<string | null>(null)
   const [probingAll, setProbingAll] = useState(false)
+  const [writingAll, setWritingAll] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [pendingDelete, setPendingDelete] =
     useState<SavedAccountSummary | null>(null)
@@ -258,7 +272,7 @@ export function AccountsPage() {
   const [totpFilter, setTotpFilter] = useState("all")
 
   const hint = useMemo(() => credsHint(credentials, t), [credentials, t])
-  const busy = submitting || probingAll || actionBusy || deleting
+  const busy = submitting || probingAll || writingAll || actionBusy || deleting
   const filteredAccounts = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return accounts.filter((account) => {
@@ -497,6 +511,42 @@ export function AccountsPage() {
     }
   }
 
+  async function writeAccount(account: SavedAccountSummary) {
+    setActionBusy(true)
+    try {
+      const res = await api<WriteResponse>(
+        "POST",
+        `/api/admin/saved-accounts/${encodeURIComponent(account.id)}/write`,
+        {}
+      )
+      toast.success(
+        `Wrote ${res.write_mode || "update"} · models ${res.model_count ?? 0}`
+      )
+      await loadAccounts()
+    } catch (err) {
+      toast.error(`Error: ${errorMessage(err)}`)
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
+  async function writeAll() {
+    setWritingAll(true)
+    try {
+      const res = await api<WriteAllResponse>(
+        "POST",
+        "/api/admin/saved-accounts/write-all",
+        {}
+      )
+      toast.success(`Wrote ${res.written ?? 0} / ${res.count ?? 0}`)
+      await loadAccounts()
+    } catch (err) {
+      toast.error(`Error: ${errorMessage(err)}`)
+    } finally {
+      setWritingAll(false)
+    }
+  }
+
   async function copyCreds(account: SavedAccountSummary) {
     setActionBusy(true)
     try {
@@ -599,6 +649,14 @@ export function AccountsPage() {
               disabled={busy || loading || accounts.length === 0}
             >
               {probingAll ? t("probing") : t("probeAll")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void writeAll()}
+              disabled={busy || loading || writingAll || accounts.length === 0}
+            >
+              {writingAll ? t("writing") : t("writeAll")}
             </Button>
             <Button
               size="sm"
@@ -726,6 +784,7 @@ export function AccountsPage() {
               onLogin={(account) => void loginAgain(account)}
               onCopyJson={(account) => void copyJson(account)}
               onExportJson={(account) => void exportJson(account)}
+              onWrite={(account) => void writeAccount(account)}
               onCopyCreds={(account) => void copyCreds(account)}
               onViewLogs={(account) => setLogAccount(account)}
               onDelete={setPendingDelete}

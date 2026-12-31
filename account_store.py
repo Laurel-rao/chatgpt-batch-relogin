@@ -48,6 +48,7 @@ from oauth_core import (
     DEFAULT_ACCOUNT_PRIORITY,
     DEFAULT_ACCOUNT_RATE_MULTIPLIER,
     build_account_credentials,
+    normalize_model_mapping,
 )
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
@@ -95,12 +96,26 @@ def _positive_number(value: Any, default: int | float, *, as_int: bool = True):
     return int(value) if as_int else float(value)
 
 
-def build_sub2api_export(record: dict, *, now: Optional[float] = None) -> dict:
+def stored_model_mapping(record: dict) -> dict[str, str]:
+    """Return the saved model mapping, if the last login stored one."""
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    return normalize_model_mapping(metadata.get("model_mapping"))
+
+
+def build_sub2api_export(
+    record: dict,
+    *,
+    now: Optional[float] = None,
+    model_mapping: Optional[dict] = None,
+) -> dict:
     """Build a one-account payload in sub2api's admin export format."""
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
     email = str(record.get("email") or metadata.get("email") or "").strip()
 
     credentials = build_account_credentials(metadata)
+    mapping = normalize_model_mapping(model_mapping) or stored_model_mapping(record)
+    if mapping:
+        credentials["model_mapping"] = mapping
     if not credentials.get("access_token"):
         raise ValueError("saved account has no access_token")
 
@@ -416,11 +431,34 @@ class SavedAccountStore:
 
     # ── export / delete ────────────────────────────────────────────────────
 
-    def export_payload(self, saved_id: str) -> Optional[dict]:
+    def export_payload(
+        self,
+        saved_id: str,
+        *,
+        model_mapping: Optional[dict] = None,
+    ) -> Optional[dict]:
         record = self.get(saved_id)
         if record is None:
             return None
-        return build_sub2api_export(record)
+        return build_sub2api_export(record, model_mapping=model_mapping)
+
+    def merge_metadata(self, saved_id: str, patch: dict) -> Optional[dict]:
+        """Merge non-empty metadata fields into a saved account profile."""
+        if not isinstance(patch, dict) or not patch:
+            return self.get(saved_id)
+        with self._lock:
+            record = self.get(saved_id)
+            if record is None:
+                return None
+            metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+            metadata = dict(metadata)
+            metadata.update(patch)
+            record["metadata"] = metadata
+            now = time.time()
+            record["updated_at"] = _utc_iso(now)
+            record["updated_at_ts"] = now
+            self._write(record)
+            return record
 
     def delete(self, saved_id: str) -> bool:
         if not self._valid_id(saved_id):

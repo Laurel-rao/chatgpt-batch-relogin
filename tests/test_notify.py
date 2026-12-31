@@ -420,6 +420,23 @@ def test_probe_dead_and_auto_relogin_hooks(client, notify_store, monkeypatch):
     drain_notify()
     assert "probe_dead" in seen
 
+    seen.clear()
+    probed_again = client.post(f"/api/admin/saved-accounts/{saved_id}/probe")
+    assert probed_again.status_code == 200
+    drain_notify()
+    assert "probe_dead" not in seen
+
+    store.mark_login_failed(
+        "dead@example.com",
+        "job-banned",
+        "OpenAI account has been deleted or deactivated",
+    )
+    seen.clear()
+    banned = client.post(f"/api/admin/saved-accounts/{saved_id}/probe")
+    assert banned.status_code == 200
+    drain_notify()
+    assert "probe_dead" not in seen
+
     spawned = []
     monkeypatch.setattr(api, "_spawn_login_job", lambda *args: spawned.append(args))
     record = store.get(saved_id)

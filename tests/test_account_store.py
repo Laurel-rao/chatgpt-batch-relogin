@@ -70,6 +70,18 @@ def test_build_sub2api_export_shape():
     }
 
 
+def test_build_sub2api_export_accepts_mapping_override():
+    metadata = sample_metadata()
+    metadata.pop("model_mapping")
+    payload = build_sub2api_export(
+        {"email": "user@example.com", "metadata": metadata},
+        model_mapping={"gpt-6-luna": "gpt-6-luna"},
+    )
+    assert payload["accounts"][0]["credentials"]["model_mapping"] == {
+        "gpt-6-luna": "gpt-6-luna"
+    }
+
+
 def test_build_sub2api_export_requires_access_token():
     with pytest.raises(ValueError, match="access_token"):
         build_sub2api_export({"email": "user@example.com", "metadata": {}})

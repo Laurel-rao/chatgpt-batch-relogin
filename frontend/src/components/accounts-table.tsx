@@ -50,6 +50,7 @@ type AccountsTableProps = {
   onLogin: (account: SavedAccountSummary) => void
   onCopyJson: (account: SavedAccountSummary) => void
   onExportJson: (account: SavedAccountSummary) => void
+  onWrite: (account: SavedAccountSummary) => void
   onCopyCreds: (account: SavedAccountSummary) => void
   onViewLogs: (account: SavedAccountSummary) => void
   onDelete: (account: SavedAccountSummary) => void
@@ -202,6 +203,7 @@ export function AccountsTable({
   onLogin,
   onCopyJson,
   onExportJson,
+  onWrite,
   onCopyCreds,
   onViewLogs,
   onDelete,
@@ -332,6 +334,16 @@ export function AccountsTable({
                       onClick={() => onExportJson(account)}
                     >
                       {t("exportJson")}
+                    </Button>
+                  ) : null}
+                  {account.has_login ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy}
+                      onClick={() => onWrite(account)}
+                    >
+                      {t("writeToSub2api")}
                     </Button>
                   ) : null}
                   <Button

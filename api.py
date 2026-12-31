@@ -71,7 +71,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from account_probe import probe_access_token
-from account_store import SavedAccountStore
+from account_store import SavedAccountStore, stored_model_mapping
 from auto_probe_runtime import (
     mark_loop_started,
     mark_loop_stopped,
@@ -96,6 +96,7 @@ from oauth_core import (
     Sub2APIClient,
     get_chatgpt_token_oauth,
     normalize_account_write_mode,
+    normalize_model_mapping,
     normalize_profile_dir_setting,
 )
 
@@ -657,6 +658,11 @@ async def _auto_probe_one(summary: dict) -> None:
     email = str(record.get("email") or "")
     login_status = str(record.get("login_status") or "")
     if login_status == "pending" or _email_has_active_job(email):
+        await asyncio.to_thread(_schedule_next_probe, saved_id)
+        return
+    # A banned or deactivated account is already terminal. Keep probing it
+    # only repeats the same 401 and the same notification.
+    if is_banned_login_error(record.get("login_error")):
         await asyncio.to_thread(_schedule_next_probe, saved_id)
         return
 
@@ -1824,6 +1830,128 @@ def _sub2api_configured() -> bool:
     return bool(SUB2API_ADMIN_TOKEN or (SUB2API_ADMIN_EMAIL and SUB2API_ADMIN_PASSWORD))
 
 
+def _sub2api_client() -> Sub2APIClient:
+    """Build an authenticated sub2api admin client from the current runtime config."""
+    client = Sub2APIClient(SUB2API_BASE, SUB2API_ADMIN_TOKEN)
+    if not SUB2API_ADMIN_TOKEN:
+        client.login(SUB2API_ADMIN_EMAIL, SUB2API_ADMIN_PASSWORD)
+    return client
+
+
+def _export_model_mapping(record: dict) -> dict:
+    """Use the saved mapping, or rebuild it from the live sub2api account."""
+    mapping = stored_model_mapping(record)
+    if mapping or not _sub2api_configured():
+        return mapping
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    email = str(record.get("email") or metadata.get("email") or "").strip()
+    account_id = metadata.get("sub2api_account_id")
+    group_id = metadata.get("sub2api_group_id")
+    try:
+        account_id = int(account_id) if account_id is not None else None
+    except (TypeError, ValueError):
+        account_id = None
+    try:
+        group_id = int(group_id) if group_id is not None else None
+    except (TypeError, ValueError):
+        group_id = None
+    try:
+        mapping = _sub2api_client().resolve_model_mapping(
+            account_id=account_id,
+            email=email,
+            group_id=None,
+        )
+    except Exception:
+        return {}
+    mapping = normalize_model_mapping(mapping)
+    saved_id = record.get("id")
+    if mapping and isinstance(saved_id, str):
+        SAVED_ACCOUNTS_STORE.merge_metadata(saved_id, {"model_mapping": mapping})
+    return mapping
+
+
+def _saved_account_token_info(record: dict, mapping: Optional[dict] = None) -> dict:
+    """Build the token payload used to write a saved login back into sub2api."""
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    token_info = dict(metadata)
+    email = str(record.get("email") or metadata.get("email") or "").strip()
+    if email:
+        token_info["email"] = email
+    resolved = normalize_model_mapping(mapping) or stored_model_mapping(record)
+    if resolved:
+        token_info["model_mapping"] = resolved
+    return token_info
+
+
+def _write_saved_account_to_sub2api(record: dict) -> dict:
+    """Push a saved login result into sub2api using the current write mode."""
+    if not _sub2api_configured():
+        raise RuntimeError("sub2api backend is not configured")
+    metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    email = str(record.get("email") or metadata.get("email") or "").strip()
+    if not email:
+        raise ValueError("saved account has no email")
+    mapping = _export_model_mapping(record)
+    token_info = _saved_account_token_info(record, mapping)
+    if not (token_info.get("access_token") or token_info.get("accessToken")):
+        raise ValueError("saved account has no access_token")
+
+    client = _sub2api_client()
+    group_name = str(metadata.get("sub2api_group_name") or SUB2API_GROUP_NAME).strip()
+    group_id = client.get_group_id(group_name or SUB2API_GROUP_NAME)
+    preferred_account_id = metadata.get("sub2api_account_id")
+    try:
+        preferred_account_id = (
+            int(preferred_account_id) if preferred_account_id is not None else None
+        )
+    except (TypeError, ValueError):
+        preferred_account_id = None
+
+    account = client.apply_login_result(
+        token_info,
+        email=email,
+        group_id=group_id,
+        mode=SUB2API_ACCOUNT_WRITE_MODE,
+        preferred_account_id=preferred_account_id,
+        concurrency=SUB2API_ACCOUNT_CONCURRENCY,
+        priority=SUB2API_ACCOUNT_PRIORITY,
+    )
+    returned = account.get("credentials") if isinstance(account.get("credentials"), dict) else {}
+    written_mapping = normalize_model_mapping(returned.get("model_mapping")) or mapping
+    if not written_mapping:
+        written_mapping = client.resolve_model_mapping(
+            account_id=account.get("id"),
+            email=email,
+            group_id=group_id,
+        )
+    saved_id = record.get("id")
+    if isinstance(saved_id, str):
+        SAVED_ACCOUNTS_STORE.merge_metadata(
+            saved_id,
+            {
+                "sub2api_account_id": account.get("id"),
+                "sub2api_account_name": account.get("name"),
+                "sub2api_group_id": group_id,
+                "sub2api_group_name": group_name or SUB2API_GROUP_NAME,
+                "sub2api_account_concurrency": account.get("concurrency"),
+                "sub2api_account_priority": account.get("priority"),
+                "sub2api_account_rate_multiplier": account.get("rate_multiplier"),
+                "sub2api_account_load_factor": account.get("load_factor"),
+                "model_mapping": written_mapping or None,
+            },
+        )
+    return {
+        "id": saved_id,
+        "email": email,
+        "write_mode": account.get("_write_mode") or SUB2API_ACCOUNT_WRITE_MODE,
+        "sub2api_account_id": account.get("id"),
+        "sub2api_account_name": account.get("name"),
+        "sub2api_group_id": group_id,
+        "model_count": len(written_mapping),
+        "replaced_account_ids": account.get("_replaced_account_ids") or [],
+    }
+
+
 def _probe_sub2api_backend() -> dict:
     """Check that the configured sub2api backend is reachable and admin auth works."""
     started = time.time()
@@ -2010,13 +2138,73 @@ async def get_login_log_screenshot(log_id: str):
 )
 async def export_saved_account(saved_id: str):
     """Return a sub2api account-backup payload importable via sub2api's Import Data."""
+    record = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Saved account not found")
+    mapping = await asyncio.to_thread(_export_model_mapping, record)
     try:
-        payload = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.export_payload, saved_id)
+        payload = await asyncio.to_thread(
+            SAVED_ACCOUNTS_STORE.export_payload,
+            saved_id,
+            model_mapping=mapping,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     if payload is None:
         raise HTTPException(status_code=404, detail="Saved account not found")
     return JSONResponse(payload)
+
+
+@api_router.post(
+    "/admin/saved-accounts/{saved_id}/write",
+    tags=["Admin - Saved Accounts"],
+    summary="Write a saved login result into sub2api",
+)
+async def write_saved_account(saved_id: str):
+    """Write the saved tokens and model mapping into sub2api without a new browser login."""
+    record = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Saved account not found")
+    try:
+        return await asyncio.to_thread(_write_saved_account_to_sub2api, record)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to write sub2api account: {exc}")
+
+
+@api_router.post(
+    "/admin/saved-accounts/write-all",
+    tags=["Admin - Saved Accounts"],
+    summary="Write all saved login results into sub2api",
+)
+async def write_all_saved_accounts():
+    """Write every saved account that already has a login result into sub2api."""
+    if not _sub2api_configured():
+        raise HTTPException(status_code=503, detail="sub2api backend is not configured")
+    accounts = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.list)
+    results = []
+    for summary in accounts:
+        saved_id = summary.get("id")
+        if not saved_id or not summary.get("has_login"):
+            continue
+        record = await asyncio.to_thread(SAVED_ACCOUNTS_STORE.get, saved_id)
+        if record is None:
+            continue
+        try:
+            results.append(await asyncio.to_thread(_write_saved_account_to_sub2api, record))
+        except Exception as exc:
+            results.append(
+                {
+                    "id": saved_id,
+                    "email": summary.get("email"),
+                    "error": str(exc)[:300],
+                }
+            )
+    written = sum(1 for item in results if not item.get("error"))
+    return {"count": len(results), "written": written, "results": results}
 
 
 @api_router.delete(
@@ -2045,15 +2233,29 @@ async def get_saved_account_credentials(saved_id: str):
     return creds
 
 
+def _probe_result_unchanged(previous: dict, result: dict) -> bool:
+    return (
+        str(previous.get("status") or "") == str(result.get("status") or "")
+        and str(previous.get("message") or "") == str(result.get("message") or "")
+        and previous.get("http_status") == result.get("http_status")
+    )
+
+
 async def _probe_saved_account(record: dict) -> dict:
     metadata = record.get("metadata") if isinstance(record.get("metadata"), dict) else {}
+    previous = record.get("probe") if isinstance(record.get("probe"), dict) else {}
     result = await asyncio.to_thread(
         probe_access_token,
         metadata.get("access_token") or "",
         metadata.get("expires_at"),
     )
     await asyncio.to_thread(SAVED_ACCOUNTS_STORE.update_probe, record["id"], result)
-    if str(result.get("status") or "") == "dead":
+    already_dead = _probe_result_unchanged(previous, result)
+    if (
+        str(result.get("status") or "") == "dead"
+        and not already_dead
+        and not is_banned_login_error(record.get("login_error"))
+    ):
         _schedule_notify(
             "probe_dead",
             email=str(record.get("email") or ""),

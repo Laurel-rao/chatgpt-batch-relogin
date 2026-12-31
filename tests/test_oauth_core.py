@@ -231,6 +231,7 @@ def test_create_account_payload_and_group_binding():
     assert models_call["method"] == "GET"
     assert models_call["url"] == "https://sub2api.example/api/v1/admin/accounts/42/models"
     assert update_call["method"] == "PUT"
+    assert update_call["json"]["credentials"]["access_token"] == "at"
     assert update_call["json"]["credentials"]["model_mapping"] == {
         "gpt-6-sol": "gpt-6-sol",
         "gpt-image-1": "gpt-image-1",
@@ -422,7 +423,6 @@ def test_update_mode_refreshes_existing_account_tokens():
             "priority": 2,
         })),
         FakeResponse(envelope({"items": [], "pages": 1})),
-        FakeResponse(envelope({"id": 42, "name": "user@example.com", "concurrency": 7, "priority": 2})),
         FakeResponse(envelope([{"id": "gpt-6-sol"}])),
         FakeResponse(envelope({"id": 42, "name": "user@example.com", "concurrency": 7, "priority": 2})),
     ])
@@ -436,10 +436,10 @@ def test_update_mode_refreshes_existing_account_tokens():
     assert account["id"] == 42
     assert account["_write_mode"] == "update"
     methods = [call["method"] for call in client.session.calls]
-    assert methods == ["GET", "GET", "PUT", "GET", "PUT"]
-    assert client.session.calls[2]["json"]["credentials"]["access_token"] == "new-at"
-    assert "concurrency" not in client.session.calls[2]["json"]
-    assert client.session.calls[4]["json"]["credentials"]["model_mapping"] == {
+    assert methods == ["GET", "GET", "GET", "PUT"]
+    assert client.session.calls[3]["json"]["credentials"]["access_token"] == "new-at"
+    assert "concurrency" not in client.session.calls[3]["json"]
+    assert client.session.calls[3]["json"]["credentials"]["model_mapping"] == {
         "gpt-6-sol": "gpt-6-sol"
     }
 
